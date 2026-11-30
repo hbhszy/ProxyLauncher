@@ -255,6 +255,26 @@ namespace ProxyLauncher
             return true;
         }
 
+        public static bool HasAnyVisibleWindowForPids(HashSet<int> pids)
+        {
+            if (pids == null || pids.Count == 0) return false;
+            bool found = false;
+            EnumWindows(delegate(IntPtr hWnd, IntPtr lParam)
+            {
+                if (!IsWindowVisible(hWnd)) return true;
+                uint pid;
+                GetWindowThreadProcessId(hWnd, out pid);
+                if (!pids.Contains((int)pid)) return true;
+                if (GetWindow(hWnd, GW_OWNER) == IntPtr.Zero || GetWindowTextLengthW(hWnd) > 0)
+                {
+                    found = true;
+                    return false;
+                }
+                return true;
+            }, IntPtr.Zero);
+            return found;
+        }
+
         // ── De-elevated Process Launch via Explorer Shell Token ──────────────
 
         private const uint PROCESS_QUERY_INFORMATION = 0x0400;

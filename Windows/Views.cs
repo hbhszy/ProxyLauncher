@@ -1080,11 +1080,34 @@ namespace ProxyLauncher
                 actions.Children.Add(leftBtns);
                 sp.Children.Add(actions);
             }
+            else if (alert.Reason == PendingAlertReasonKind.QuitOnlyTimedOut)
+            {
+                sp.Children.Add(new TextBlock
+                {
+                    Text = string.Format("「{0}」窗口未关闭，可能有未保存内容。", alert.Entry.Name),
+                    FontFamily = UIFactory.UiFont,
+                    FontSize = 11.5,
+                    Foreground = _palette.PrimaryText,
+                    Margin = new Thickness(0, 0, 0, 6)
+                });
+                DockPanel actions = new DockPanel();
+                Border cancelBtn = UIFactory.CreateTextButton("取消", _palette, delegate() { _vm.DismissPendingAlert(); }, 11, false, false, false, null);
+                DockPanel.SetDock(cancelBtn, Dock.Right);
+                actions.Children.Add(cancelBtn);
+
+                Border forceBtn = UIFactory.CreateTextButton("强制退出", _palette, delegate()
+                {
+                    _vm.DismissPendingAlert();
+                    _vm.QuitOnly(alert.Entry, true);
+                }, 11, false, true, true, null);
+                actions.Children.Add(forceBtn);
+                sp.Children.Add(actions);
+            }
             else
             {
                 sp.Children.Add(new TextBlock
                 {
-                    Text = string.Format("「{0}」未响应退出。", alert.Entry.Name),
+                    Text = string.Format("「{0}」窗口未关闭，可能有未保存内容。", alert.Entry.Name),
                     FontFamily = UIFactory.UiFont,
                     FontSize = 11.5,
                     Foreground = _palette.PrimaryText,

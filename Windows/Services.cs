@@ -1010,24 +1010,49 @@ namespace ProxyLauncher
             List<Process> targets = FindRunningProcesses(entry);
             if (targets.Count == 0) return true;
 
+            bool hadVisibleWindow = HasVisibleWindow(targets);
+
             try
             {
-                SendQuitSignal(targets, force);
+                // Seamless tray handling: if the app has NO visible window (already purely in tray/background),
+                // terminate its process tree directly without nagging the user for a second confirmation.
+                bool effectiveForce = force || !hadVisibleWindow;
+                SendQuitSignal(targets, effectiveForce);
+                force = effectiveForce;
             }
             finally
             {
                 DisposeList(targets);
             }
 
-            int maxAttempts = force ? 30 : 80; // 3.0s / 8.0s
+            int maxAttempts = force ? 30 : 45; // 3.0s / 4.5s
+            int hiddenToTrayStreak = 0;
             for (int attempt = 0; attempt < maxAttempts; attempt++)
             {
                 await Task.Delay(100);
                 List<Process> remaining = FindRunningProcesses(entry);
                 bool empty = (remaining.Count == 0);
-                if (!empty && !force && attempt == 30)
+
+                if (!empty && !force)
                 {
-                    SendQuitSignal(remaining, false);
+                    bool anyVisible = HasVisibleWindow(remaining);
+                    if (!anyVisible)
+                    {
+                        hiddenToTrayStreak++;
+                        // Window closed cleanly without any "Save changes?" prompt and hid to tray:
+                        // wait 0.8s grace period so the app finishes flushing state, then seamlessly end background process tree.
+                        if (hiddenToTrayStreak >= 8)
+                        {
+                            SendQuitSignal(remaining, true);
+                            force = true;
+                            maxAttempts = attempt + 25;
+                        }
+                    }
+                    else
+                    {
+                        hiddenToTrayStreak = 0;
+                        if (attempt == 25) SendQuitSignal(remaining, false);
+                    }
                 }
                 DisposeList(remaining);
 
@@ -1045,8 +1070,23 @@ namespace ProxyLauncher
             return exited;
         }
 
-        private static void SendQuitSignal(List<Process> targets, bool force)
+        private static bool HasVisibleWindow(List<Process> procs)
         {
+            HashSet<int> pids = new HashSet<int>();
+            for (int i = 0; i < procs.Count; i++)
+            {
+                try
+                {
+                    if (!procs[i].HasExited) pids.Add(procs[i].Id);
+                }
+                catch { }
+            }
+            return Win32Interop.HasAnyVisibleWindowForPids(pids);
+        }
+
+        private static bool SendQuitSignal(List<Process> targets, bool force)
+        {
+            bool sentWindowClose = false;
             for (int i = 0; i < targets.Count; i++)
             {
                 try
@@ -1054,15 +1094,44 @@ namespace ProxyLauncher
                     if (targets[i].HasExited) continue;
                     if (force)
                     {
-                        targets[i].Kill();
+                        KillProcessTree(targets[i]);
                     }
                     else
                     {
-                        targets[i].CloseMainWindow();
+                        if (targets[i].CloseMainWindow())
+                        {
+                            sentWindowClose = true;
+                        }
                     }
                 }
                 catch { }
             }
+            return sentWindowClose;
+        }
+
+        private static void KillProcessTree(Process proc)
+        {
+            try
+            {
+                ProcessStartInfo psi = new ProcessStartInfo();
+                psi.FileName = "taskkill.exe";
+                psi.Arguments = string.Format("/F /T /PID {0}", proc.Id);
+                psi.UseShellExecute = false;
+                psi.CreateNoWindow = true;
+                psi.RedirectStandardOutput = true;
+                psi.RedirectStandardError = true;
+                using (Process tk = Process.Start(psi))
+                {
+                    tk.WaitForExit(3000);
+                }
+            }
+            catch { }
+
+            try
+            {
+                if (!proc.HasExited) proc.Kill();
+            }
+            catch { }
         }
 
         private static void DisposeList(List<Process> list)

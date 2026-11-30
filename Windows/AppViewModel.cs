@@ -1036,23 +1036,33 @@ namespace ProxyLauncher
 
         public void QuitOnly(AppEntry entry)
         {
+            QuitOnly(entry, false);
+        }
+
+        public void QuitOnly(AppEntry entry, bool force)
+        {
             Task.Run(async delegate()
             {
                 RunOnUI(delegate() { BusyAppPath = entry.Path; NotifyStateChanged(); });
                 try
                 {
-                    bool exited = await AppLauncher.QuitAppAsync(entry, false);
+                    bool exited = await AppLauncher.QuitAppAsync(entry, force);
                     RunOnUI(delegate()
                     {
                         if (exited)
                         {
                             _proxiedPaths.Remove(entry.Path);
                             SyncRunningStatesAsync();
-                            ShowToast(ToastKind.Info, "已退出 " + entry.Name);
+                            ShowToast(ToastKind.Info, (force ? "已强制退出 " : "已退出 ") + entry.Name);
+                        }
+                        else if (!force)
+                        {
+                            PendingAlert = PendingActionAlert.QuitOnlyTimedOut(entry);
+                            NotifyPreferredSize();
                         }
                         else
                         {
-                            ShowToast(ToastKind.Warning, entry.Name + " 未响应退出，请检查是否有未保存内容");
+                            ShowToast(ToastKind.Warning, "无法终止 " + entry.Name + "（可能权限不足或受系统保护）");
                         }
                     });
                 }

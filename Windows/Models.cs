@@ -66,7 +66,8 @@ namespace ProxyLauncher
     public enum PendingAlertReasonKind
     {
         ProxyOffline,
-        QuitTimedOut
+        QuitTimedOut,
+        QuitOnlyTimedOut
     }
 
     public static class EnumHelpers
@@ -421,6 +422,11 @@ namespace ProxyLauncher
         public static PendingActionAlert QuitTimedOut(AppEntry entry, bool useProxy)
         {
             return new PendingActionAlert(PendingAlertReasonKind.QuitTimedOut, entry, true, useProxy);
+        }
+
+        public static PendingActionAlert QuitOnlyTimedOut(AppEntry entry)
+        {
+            return new PendingActionAlert(PendingAlertReasonKind.QuitOnlyTimedOut, entry, false, false);
         }
     }
 
