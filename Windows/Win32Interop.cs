@@ -1,0 +1,888 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Security.Principal;
+using System.Text;
+using System.Windows;
+using System.Windows.Interop;
+using System.Windows.Media;
+using System.Windows.Media.Imaging;
+using Microsoft.Win32;
+
+namespace ProxyLauncher
+{
+    public sealed class ShellLinkInfo
+    {
+        public string TargetPath { get; set; }
+        public string Arguments { get; set; }
+        public string WorkingDirectory { get; set; }
+        public string IconPath { get; set; }
+        public int IconIndex { get; set; }
+        public string Description { get; set; }
+    }
+
+    public static class Win32Interop
+    {
+        // ── Admin / Elevation ────────────────────────────────────────────────
+
+        public static bool IsRunningAsAdmin()
+        {
+            try
+            {
+                using (WindowsIdentity id = WindowsIdentity.GetCurrent())
+                {
+                    WindowsPrincipal principal = new WindowsPrincipal(id);
+                    return principal.IsInRole(WindowsBuiltInRole.Administrator);
+                }
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        public static bool LaunchSelfAsAdmin(string arguments)
+        {
+            try
+            {
+                string exe = Process.GetCurrentProcess().MainModule.FileName;
+                ProcessStartInfo psi = new ProcessStartInfo();
+                psi.FileName = exe;
+                psi.Arguments = arguments ?? "";
+                psi.UseShellExecute = true;
+                psi.Verb = "runas";
+                Process.Start(psi);
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        // ── Windows Theme Detection ──────────────────────────────────────────
+
+        public static bool IsAppsDarkTheme()
+        {
+            try
+            {
+                using (RegistryKey key = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"))
+                {
+                    if (key != null)
+                    {
+                        object val = key.GetValue("AppsUseLightTheme");
+                        if (val is int) return ((int)val) == 0;
+                    }
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        public static bool IsSystemTrayDarkTheme()
+        {
+            try
+            {
+                using (RegistryKey key = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"))
+                {
+                    if (key != null)
+                    {
+                        object val = key.GetValue("SystemUsesLightTheme");
+                        if (val is int) return ((int)val) == 0;
+                    }
+                }
+            }
+            catch { }
+            return true;
+        }
+
+        // ── DWM Win11 Rounded Corners & Dark Mode ────────────────────────────
+
+        private const int DWMWA_USE_IMMERSIVE_DARK_MODE = 20;
+        private const int DWMWA_WINDOW_CORNER_PREFERENCE = 33;
+        private const int DWMWCP_ROUND = 2;
+
+        [DllImport("dwmapi.dll", PreserveSig = true)]
+        private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
+
+        public static void ApplyWin11WindowStyle(Window window, bool darkMode)
+        {
+            try
+            {
+                IntPtr hwnd = new WindowInteropHelper(window).Handle;
+                if (hwnd == IntPtr.Zero) return;
+                int corner = DWMWCP_ROUND;
+                DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, ref corner, sizeof(int));
+                int dark = darkMode ? 1 : 0;
+                DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, ref dark, sizeof(int));
+            }
+            catch { }
+        }
+
+        // ── Short Path (8.3) for ANSI CLI Safety ─────────────────────────────
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern uint GetShortPathNameW(string lpszLongPath, StringBuilder lpszShortPath, uint cchBuffer);
+
+        public static string GetAnsiSafePath(string path)
+        {
+            if (string.IsNullOrEmpty(path)) return path;
+            try
+            {
+                byte[] ansi = Encoding.Default.GetBytes(path);
+                string roundTrip = Encoding.Default.GetString(ansi);
+                if (string.Equals(roundTrip, path, StringComparison.Ordinal))
+                {
+                    return path;
+                }
+                StringBuilder sb = new StringBuilder(1024);
+                uint len = GetShortPathNameW(path, sb, (uint)sb.Capacity);
+                if (len > 0 && len < sb.Capacity)
+                {
+                    return sb.ToString();
+                }
+            }
+            catch { }
+            return path;
+        }
+
+        // ── Process Image Path (Works Across Privileges) ─────────────────────
+
+        private const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern IntPtr OpenProcess(uint dwDesiredAccess, bool bInheritHandle, int dwProcessId);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern bool QueryFullProcessImageNameW(IntPtr hProcess, int dwFlags, StringBuilder lpExeName, ref int lpdwSize);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool CloseHandle(IntPtr hObject);
+
+        public static string GetProcessImagePath(int pid)
+        {
+            if (pid <= 4) return null;
+            IntPtr hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
+            if (hProc == IntPtr.Zero) return null;
+            try
+            {
+                int capacity = 1024;
+                StringBuilder sb = new StringBuilder(capacity);
+                if (QueryFullProcessImageNameW(hProc, 0, sb, ref capacity) && capacity > 0)
+                {
+                    return sb.ToString(0, capacity);
+                }
+                return null;
+            }
+            finally
+            {
+                CloseHandle(hProc);
+            }
+        }
+
+        // ── Window Activation (Bring Running App to Foreground) ──────────────
+
+        private delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+
+        [DllImport("user32.dll")]
+        private static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
+
+        [DllImport("user32.dll")]
+        private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+
+        [DllImport("user32.dll")]
+        private static extern bool IsWindowVisible(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        private static extern bool IsIconic(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        private static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+
+        [DllImport("user32.dll")]
+        private static extern bool SetForegroundWindow(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        private static extern bool AllowSetForegroundWindow(uint dwProcessId);
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr GetWindow(IntPtr hWnd, uint uCmd);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern int GetWindowTextLengthW(IntPtr hWnd);
+
+        private const int SW_RESTORE = 9;
+        private const int SW_SHOW = 5;
+        private const uint GW_OWNER = 4;
+
+        public static bool ActivateAnyWindowForPids(HashSet<int> pids)
+        {
+            if (pids == null || pids.Count == 0) return false;
+            IntPtr bestHwnd = IntPtr.Zero;
+            uint bestPid = 0;
+
+            EnumWindows(delegate(IntPtr hWnd, IntPtr lParam)
+            {
+                if (!IsWindowVisible(hWnd)) return true;
+                if (GetWindow(hWnd, GW_OWNER) != IntPtr.Zero) return true;
+                uint pid;
+                GetWindowThreadProcessId(hWnd, out pid);
+                if (!pids.Contains((int)pid)) return true;
+
+                if (bestHwnd == IntPtr.Zero || GetWindowTextLengthW(hWnd) > 0)
+                {
+                    bestHwnd = hWnd;
+                    bestPid = pid;
+                    if (GetWindowTextLengthW(hWnd) > 0) return false;
+                }
+                return true;
+            }, IntPtr.Zero);
+
+            if (bestHwnd == IntPtr.Zero) return false;
+
+            if (IsIconic(bestHwnd))
+            {
+                ShowWindow(bestHwnd, SW_RESTORE);
+            }
+            else
+            {
+                ShowWindow(bestHwnd, SW_SHOW);
+            }
+            AllowSetForegroundWindow(bestPid);
+            SetForegroundWindow(bestHwnd);
+            return true;
+        }
+
+        // ── De-elevated Process Launch via Explorer Shell Token ──────────────
+
+        private const uint PROCESS_QUERY_INFORMATION = 0x0400;
+        private const uint TOKEN_DUPLICATE = 0x0002;
+        private const uint TOKEN_ASSIGN_PRIMARY = 0x0001;
+        private const uint TOKEN_QUERY = 0x0008;
+        private const uint TOKEN_ADJUST_DEFAULT = 0x0080;
+        private const uint TOKEN_ADJUST_SESSIONID = 0x0100;
+        private const int SecurityImpersonation = 2;
+        private const int TokenPrimary = 1;
+        private const uint CREATE_UNICODE_ENVIRONMENT = 0x00000400;
+        private const uint LOGON_WITH_PROFILE = 0x00000001;
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr GetShellWindow();
+
+        [DllImport("advapi32.dll", SetLastError = true)]
+        private static extern bool OpenProcessToken(IntPtr ProcessHandle, uint DesiredAccess, out IntPtr TokenHandle);
+
+        [DllImport("advapi32.dll", SetLastError = true)]
+        private static extern bool DuplicateTokenEx(
+            IntPtr hExistingToken,
+            uint dwDesiredAccess,
+            IntPtr lpTokenAttributes,
+            int ImpersonationLevel,
+            int TokenType,
+            out IntPtr phNewToken);
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        private struct STARTUPINFO
+        {
+            public int cb;
+            public string lpReserved;
+            public string lpDesktop;
+            public string lpTitle;
+            public int dwX;
+            public int dwY;
+            public int dwXSize;
+            public int dwYSize;
+            public int dwXCountChars;
+            public int dwYCountChars;
+            public int dwFillAttribute;
+            public int dwFlags;
+            public short wShowWindow;
+            public short cbReserved2;
+            public IntPtr lpReserved2;
+            public IntPtr hStdInput;
+            public IntPtr hStdOutput;
+            public IntPtr hStdError;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct PROCESS_INFORMATION
+        {
+            public IntPtr hProcess;
+            public IntPtr hThread;
+            public int dwProcessId;
+            public int dwThreadId;
+        }
+
+        [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern bool CreateProcessWithTokenW(
+            IntPtr hToken,
+            uint dwLogonFlags,
+            string lpApplicationName,
+            string lpCommandLine,
+            uint dwCreationFlags,
+            IntPtr lpEnvironment,
+            string lpCurrentDirectory,
+            ref STARTUPINFO lpStartupInfo,
+            out PROCESS_INFORMATION lpProcessInformation);
+
+        private static byte[] BuildUnicodeEnvironmentBlock(Dictionary<string, string> env)
+        {
+            List<string> keys = new List<string>(env.Keys);
+            keys.Sort(StringComparer.OrdinalIgnoreCase);
+
+            StringBuilder sb = new StringBuilder();
+            for (int i = 0; i < keys.Count; i++)
+            {
+                string k = keys[i];
+                if (string.IsNullOrEmpty(k)) continue;
+                string v = env[k] ?? "";
+                sb.Append(k);
+                sb.Append('=');
+                sb.Append(v);
+                sb.Append('\0');
+            }
+            sb.Append('\0');
+            return Encoding.Unicode.GetBytes(sb.ToString());
+        }
+
+        public static bool TryLaunchDeElevated(
+            string exePath,
+            string arguments,
+            string workingDirectory,
+            Dictionary<string, string> environment,
+            out string errorMessage)
+        {
+            errorMessage = "";
+            IntPtr shellWnd = GetShellWindow();
+            if (shellWnd == IntPtr.Zero) return false;
+
+            uint shellPid;
+            GetWindowThreadProcessId(shellWnd, out shellPid);
+            if (shellPid == 0) return false;
+
+            IntPtr hShellProc = OpenProcess(PROCESS_QUERY_INFORMATION, false, (int)shellPid);
+            if (hShellProc == IntPtr.Zero) return false;
+
+            IntPtr hShellToken = IntPtr.Zero;
+            IntPtr hPrimaryToken = IntPtr.Zero;
+            IntPtr envPtr = IntPtr.Zero;
+
+            try
+            {
+                if (!OpenProcessToken(hShellProc, TOKEN_DUPLICATE, out hShellToken))
+                    return false;
+
+                uint access = TOKEN_QUERY | TOKEN_ASSIGN_PRIMARY | TOKEN_DUPLICATE | TOKEN_ADJUST_DEFAULT | TOKEN_ADJUST_SESSIONID;
+                if (!DuplicateTokenEx(hShellToken, access, IntPtr.Zero, SecurityImpersonation, TokenPrimary, out hPrimaryToken))
+                    return false;
+
+                string cmdLine = ProxyURLParser.QuoteWindowsArg(exePath);
+                if (!string.IsNullOrWhiteSpace(arguments))
+                {
+                    cmdLine = cmdLine + " " + arguments;
+                }
+
+                byte[] envBytes = BuildUnicodeEnvironmentBlock(environment);
+                envPtr = Marshal.AllocHGlobal(envBytes.Length);
+                Marshal.Copy(envBytes, 0, envPtr, envBytes.Length);
+
+                STARTUPINFO si = new STARTUPINFO();
+                si.cb = Marshal.SizeOf(typeof(STARTUPINFO));
+                si.lpDesktop = @"winsta0\default";
+
+                PROCESS_INFORMATION pi;
+                bool ok = CreateProcessWithTokenW(
+                    hPrimaryToken,
+                    0,
+                    null,
+                    cmdLine,
+                    CREATE_UNICODE_ENVIRONMENT,
+                    envPtr,
+                    string.IsNullOrEmpty(workingDirectory) ? null : workingDirectory,
+                    ref si,
+                    out pi);
+
+                if (ok)
+                {
+                    if (pi.hThread != IntPtr.Zero) CloseHandle(pi.hThread);
+                    if (pi.hProcess != IntPtr.Zero) CloseHandle(pi.hProcess);
+                    return true;
+                }
+                errorMessage = "Win32 error " + Marshal.GetLastWin32Error();
+                return false;
+            }
+            catch (Exception ex)
+            {
+                errorMessage = ex.Message;
+                return false;
+            }
+            finally
+            {
+                if (envPtr != IntPtr.Zero) Marshal.FreeHGlobal(envPtr);
+                if (hPrimaryToken != IntPtr.Zero) CloseHandle(hPrimaryToken);
+                if (hShellToken != IntPtr.Zero) CloseHandle(hShellToken);
+                CloseHandle(hShellProc);
+            }
+        }
+
+        // ── Graceful Console Ctrl+C for ProxyBridge_CLI.exe ──────────────────
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool AttachConsole(uint dwProcessId);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool FreeConsole();
+
+        private delegate bool ConsoleCtrlDelegate(uint CtrlType);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool SetConsoleCtrlHandler(ConsoleCtrlDelegate HandlerRoutine, bool Add);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool GenerateConsoleCtrlEvent(uint dwCtrlEvent, uint dwProcessGroupId);
+
+        private const uint CTRL_C_EVENT = 0;
+        private const uint CTRL_BREAK_EVENT = 1;
+        private static readonly object CtrlCLock = new object();
+        // Pinned static delegate so GC never collects it; swallows CTRL_C/CTRL_BREAK in this GUI parent
+        // WITHOUT calling SetConsoleCtrlHandler(null, true) (which would be inherited by child processes).
+        private static readonly ConsoleCtrlDelegate KeepAliveCtrlHandler = delegate(uint ev)
+        {
+            return ev == CTRL_C_EVENT || ev == CTRL_BREAK_EVENT;
+        };
+
+        public static void TrySendCtrlC(int pid)
+        {
+            lock (CtrlCLock)
+            {
+                try
+                {
+                    FreeConsole();
+                    if (AttachConsole((uint)pid))
+                    {
+                        SetConsoleCtrlHandler(KeepAliveCtrlHandler, true);
+                        try
+                        {
+                            GenerateConsoleCtrlEvent(CTRL_C_EVENT, 0);
+                            System.Threading.Thread.Sleep(200);
+                        }
+                        finally
+                        {
+                            FreeConsole();
+                        }
+                    }
+                }
+                catch { }
+            }
+        }
+
+        // ── Win32 Job Object (Auto-Kill Child on Parent Crash/Exit) ──────────
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern IntPtr CreateJobObjectW(IntPtr lpJobAttributes, string lpName);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool SetInformationJobObject(IntPtr hJob, int JobObjectInfoClass, IntPtr lpJobObjectInfo, uint cbJobObjectInfoLength);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool AssignProcessToJobObject(IntPtr hJob, IntPtr hProcess);
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct JOBOBJECT_BASIC_LIMIT_INFORMATION
+        {
+            public long PerProcessUserTimeLimit;
+            public long PerJobUserTimeLimit;
+            public uint LimitFlags;
+            public UIntPtr MinimumWorkingSetSize;
+            public UIntPtr MaximumWorkingSetSize;
+            public uint ActiveProcessLimit;
+            public UIntPtr Affinity;
+            public uint PriorityClass;
+            public uint SchedulingClass;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct IO_COUNTERS
+        {
+            public ulong ReadOperationCount;
+            public ulong WriteOperationCount;
+            public ulong OtherOperationCount;
+            public ulong ReadTransferCount;
+            public ulong WriteTransferCount;
+            public ulong OtherTransferCount;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+        {
+            public JOBOBJECT_BASIC_LIMIT_INFORMATION BasicLimitInformation;
+            public IO_COUNTERS IoInfo;
+            public UIntPtr ProcessMemoryLimit;
+            public UIntPtr JobMemoryLimit;
+            public UIntPtr PeakProcessMemoryUsed;
+            public UIntPtr PeakJobMemoryUsed;
+        }
+
+        private const int JobObjectExtendedLimitInformation = 9;
+        private const uint JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000;
+
+        public sealed class ChildProcessJob : IDisposable
+        {
+            private IntPtr _hJob;
+
+            public ChildProcessJob()
+            {
+                _hJob = CreateJobObjectW(IntPtr.Zero, null);
+                if (_hJob == IntPtr.Zero) return;
+
+                JOBOBJECT_EXTENDED_LIMIT_INFORMATION info = new JOBOBJECT_EXTENDED_LIMIT_INFORMATION();
+                info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+
+                int size = Marshal.SizeOf(typeof(JOBOBJECT_EXTENDED_LIMIT_INFORMATION));
+                IntPtr ptr = Marshal.AllocHGlobal(size);
+                try
+                {
+                    Marshal.StructureToPtr(info, ptr, false);
+                    SetInformationJobObject(_hJob, JobObjectExtendedLimitInformation, ptr, (uint)size);
+                }
+                finally
+                {
+                    Marshal.FreeHGlobal(ptr);
+                }
+            }
+
+            public void Assign(Process proc)
+            {
+                if (_hJob == IntPtr.Zero || proc == null) return;
+                try
+                {
+                    AssignProcessToJobObject(_hJob, proc.Handle);
+                }
+                catch { }
+            }
+
+            public void Dispose()
+            {
+                if (_hJob != IntPtr.Zero)
+                {
+                    CloseHandle(_hJob);
+                    _hJob = IntPtr.Zero;
+                }
+            }
+        }
+
+        // ── Shell Shortcut (.lnk) Resolution via COM IShellLinkW ─────────────
+
+        [ComImport]
+        [Guid("00021401-0000-0000-C000-000000000046")]
+        private class ShellLinkCoClass { }
+
+        [ComImport]
+        [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        [Guid("000214F9-0000-0000-C000-000000000046")]
+        private interface IShellLinkW
+        {
+            void GetPath([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder pszFile, int cchMaxPath, IntPtr pfd, uint fFlags);
+            void GetIDList(out IntPtr ppidl);
+            void SetIDList(IntPtr pidl);
+            void GetDescription([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder pszName, int cchMaxName);
+            void SetDescription([MarshalAs(UnmanagedType.LPWStr)] string pszName);
+            void GetWorkingDirectory([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder pszDir, int cchMaxPath);
+            void SetWorkingDirectory([MarshalAs(UnmanagedType.LPWStr)] string pszDir);
+            void GetArguments([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder pszArgs, int cchMaxPath);
+            void SetArguments([MarshalAs(UnmanagedType.LPWStr)] string pszArgs);
+            void GetHotkey(out short pwHotkey);
+            void SetHotkey(short wHotkey);
+            void GetShowCmd(out int piShowCmd);
+            void SetShowCmd(int iShowCmd);
+            void GetIconLocation([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder pszIconPath, int cchIconPath, out int piIcon);
+            void SetIconLocation([MarshalAs(UnmanagedType.LPWStr)] string pszIconPath, int iIcon);
+            void SetRelativePath([MarshalAs(UnmanagedType.LPWStr)] string pszPathRel, uint dwReserved);
+            void Resolve(IntPtr hwnd, uint fFlags);
+            void SetPath([MarshalAs(UnmanagedType.LPWStr)] string pszFile);
+        }
+
+        [ComImport]
+        [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        [Guid("0000010b-0000-0000-C000-000000000046")]
+        private interface IPersistFile
+        {
+            void GetClassID(out Guid pClassID);
+            [PreserveSig] int IsDirty();
+            void Load([MarshalAs(UnmanagedType.LPWStr)] string pszFileName, uint dwMode);
+            void Save([MarshalAs(UnmanagedType.LPWStr)] string pszFileName, [MarshalAs(UnmanagedType.Bool)] bool fRemember);
+            void SaveCompleted([MarshalAs(UnmanagedType.LPWStr)] string pszFileName);
+            void GetCurFile([MarshalAs(UnmanagedType.LPWStr)] out string ppszFileName);
+        }
+
+        public static ShellLinkInfo ResolveShortcut(string lnkPath)
+        {
+            if (string.IsNullOrEmpty(lnkPath) || !File.Exists(lnkPath)) return null;
+            IShellLinkW link = null;
+            try
+            {
+                link = (IShellLinkW)new ShellLinkCoClass();
+                IPersistFile pf = (IPersistFile)link;
+                pf.Load(lnkPath, 0);
+
+                StringBuilder target = new StringBuilder(1024);
+                link.GetPath(target, target.Capacity, IntPtr.Zero, 0);
+
+                StringBuilder args = new StringBuilder(1024);
+                link.GetArguments(args, args.Capacity);
+
+                StringBuilder workDir = new StringBuilder(1024);
+                link.GetWorkingDirectory(workDir, workDir.Capacity);
+
+                StringBuilder iconPath = new StringBuilder(1024);
+                int iconIndex;
+                link.GetIconLocation(iconPath, iconPath.Capacity, out iconIndex);
+
+                StringBuilder desc = new StringBuilder(512);
+                link.GetDescription(desc, desc.Capacity);
+
+                ShellLinkInfo info = new ShellLinkInfo();
+                info.TargetPath = Environment.ExpandEnvironmentVariables(target.ToString().Trim());
+                info.Arguments = args.ToString().Trim();
+                info.WorkingDirectory = Environment.ExpandEnvironmentVariables(workDir.ToString().Trim());
+                info.IconPath = Environment.ExpandEnvironmentVariables(iconPath.ToString().Trim());
+                info.IconIndex = iconIndex;
+                info.Description = desc.ToString().Trim();
+                return info;
+            }
+            catch
+            {
+                return null;
+            }
+            finally
+            {
+                if (link != null) Marshal.ReleaseComObject(link);
+            }
+        }
+
+        // ── High-DPI Alpha-Preserving Shell Icon Extraction ──────────────────
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct SIZE
+        {
+            public int cx;
+            public int cy;
+            public SIZE(int x, int y) { cx = x; cy = y; }
+        }
+
+        [ComImport]
+        [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        [Guid("bcc18b79-ba16-442f-80c4-8a59c30c463b")]
+        private interface IShellItemImageFactory
+        {
+            [PreserveSig]
+            int GetImage(SIZE size, int flags, out IntPtr phbm);
+        }
+
+        [DllImport("shell32.dll", CharSet = CharSet.Unicode, PreserveSig = true)]
+        private static extern int SHCreateItemFromParsingName(
+            [MarshalAs(UnmanagedType.LPWStr)] string pszPath,
+            IntPtr pbc,
+            ref Guid riid,
+            [MarshalAs(UnmanagedType.Interface)] out IShellItemImageFactory ppv);
+
+        [DllImport("gdi32.dll")]
+        private static extern bool DeleteObject(IntPtr hObject);
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct BITMAP
+        {
+            public int bmType;
+            public int bmWidth;
+            public int bmHeight;
+            public int bmWidthBytes;
+            public ushort bmPlanes;
+            public ushort bmBitsPixel;
+            public IntPtr bmBits;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct BITMAPINFOHEADER
+        {
+            public uint biSize;
+            public int biWidth;
+            public int biHeight;
+            public ushort biPlanes;
+            public ushort biBitCount;
+            public uint biCompression;
+            public uint biSizeImage;
+            public int biXPelsPerMeter;
+            public int biYPelsPerMeter;
+            public uint biClrUsed;
+            public uint biClrImportant;
+        }
+
+        [DllImport("gdi32.dll")]
+        private static extern int GetObject(IntPtr hgdiobj, int cbBuffer, out BITMAP lpvObject);
+
+        [DllImport("gdi32.dll")]
+        private static extern int GetDIBits(IntPtr hdc, IntPtr hbmp, uint uStartScan, uint cScanLines, byte[] lpvBits, ref BITMAPINFOHEADER lpbmi, uint uUsage);
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr GetDC(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        private static extern int ReleaseDC(IntPtr hWnd, IntPtr hDC);
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        private struct SHFILEINFO
+        {
+            public IntPtr hIcon;
+            public int iIcon;
+            public uint dwAttributes;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)]
+            public string szDisplayName;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 80)]
+            public string szTypeName;
+        }
+
+        [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+        private static extern IntPtr SHGetFileInfoW(string pszPath, uint dwFileAttributes, ref SHFILEINFO psfi, uint cbSizeFileInfo, uint uFlags);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool DestroyIcon(IntPtr hIcon);
+
+        private const int SIIGBF_ICONONLY = 0x00000004;
+        private const int SIIGBF_BIGGERSIZEOK = 0x00000001;
+        private const uint SHGFI_ICON = 0x000000100;
+        private const uint SHGFI_LARGEICON = 0x000000000;
+
+        public static BitmapSource ExtractHighResIcon(string filePath, int sizePx)
+        {
+            if (string.IsNullOrEmpty(filePath) || !File.Exists(filePath)) return null;
+
+            // Primary: IShellItemImageFactory (exact crisp Windows 11 Explorer / Start Menu icon)
+            IShellItemImageFactory factory = null;
+            IntPtr hBitmap = IntPtr.Zero;
+            try
+            {
+                Guid iid = new Guid("bcc18b79-ba16-442f-80c4-8a59c30c463b");
+                int hr = SHCreateItemFromParsingName(filePath, IntPtr.Zero, ref iid, out factory);
+                if (hr == 0 && factory != null)
+                {
+                    hr = factory.GetImage(new SIZE(sizePx, sizePx), SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK, out hBitmap);
+                    if (hr == 0 && hBitmap != IntPtr.Zero)
+                    {
+                        BitmapSource bmp = HBitmapToBgraBitmapSource(hBitmap);
+                        if (bmp != null) return bmp;
+                    }
+                }
+            }
+            catch { }
+            finally
+            {
+                if (hBitmap != IntPtr.Zero) DeleteObject(hBitmap);
+                if (factory != null) Marshal.ReleaseComObject(factory);
+            }
+
+            // Fallback: SHGetFileInfo large icon
+            try
+            {
+                SHFILEINFO shfi = new SHFILEINFO();
+                IntPtr res = SHGetFileInfoW(filePath, 0, ref shfi, (uint)Marshal.SizeOf(shfi), SHGFI_ICON | SHGFI_LARGEICON);
+                if (res != IntPtr.Zero && shfi.hIcon != IntPtr.Zero)
+                {
+                    try
+                    {
+                        BitmapSource src = Imaging.CreateBitmapSourceFromHIcon(shfi.hIcon, Int32Rect.Empty, BitmapSizeOptions.FromEmptyOptions());
+                        src.Freeze();
+                        return src;
+                    }
+                    finally
+                    {
+                        DestroyIcon(shfi.hIcon);
+                    }
+                }
+            }
+            catch { }
+
+            return null;
+        }
+
+        private static BitmapSource HBitmapToBgraBitmapSource(IntPtr hBitmap)
+        {
+            BITMAP bm;
+            if (GetObject(hBitmap, Marshal.SizeOf(typeof(BITMAP)), out bm) == 0) return null;
+            int w = bm.bmWidth;
+            int h = bm.bmHeight;
+            if (w <= 0 || h <= 0) return null;
+
+            int stride = w * 4;
+            byte[] pixels = new byte[stride * h];
+
+            BITMAPINFOHEADER bmi = new BITMAPINFOHEADER();
+            bmi.biSize = (uint)Marshal.SizeOf(typeof(BITMAPINFOHEADER));
+            bmi.biWidth = w;
+            bmi.biHeight = -h; // top-down
+            bmi.biPlanes = 1;
+            bmi.biBitCount = 32;
+            bmi.biCompression = 0; // BI_RGB
+
+            IntPtr hdc = GetDC(IntPtr.Zero);
+            try
+            {
+                int lines = GetDIBits(hdc, hBitmap, 0, (uint)h, pixels, ref bmi, 0);
+                if (lines <= 0) return null;
+            }
+            finally
+            {
+                ReleaseDC(IntPtr.Zero, hdc);
+            }
+
+            // Check if alpha channel is completely zero (legacy non-alpha icon)
+            bool hasAlpha = false;
+            for (int i = 3; i < pixels.Length; i += 4)
+            {
+                if (pixels[i] != 0) { hasAlpha = true; break; }
+            }
+            if (!hasAlpha)
+            {
+                for (int i = 3; i < pixels.Length; i += 4) pixels[i] = 255;
+            }
+
+            BitmapSource bmp = BitmapSource.Create(w, h, 96, 96, PixelFormats.Bgra32, null, pixels, stride);
+            bmp.Freeze();
+            return bmp;
+        }
+
+        public static BitmapSource CreateGrayscalePreservingAlpha(BitmapSource source)
+        {
+            if (source == null) return null;
+            try
+            {
+                FormatConvertedBitmap bgra = new FormatConvertedBitmap(source, PixelFormats.Bgra32, null, 0);
+                int w = bgra.PixelWidth;
+                int h = bgra.PixelHeight;
+                int stride = w * 4;
+                byte[] pixels = new byte[stride * h];
+                bgra.CopyPixels(pixels, stride, 0);
+
+                for (int i = 0; i < pixels.Length; i += 4)
+                {
+                    byte b = pixels[i];
+                    byte g = pixels[i + 1];
+                    byte r = pixels[i + 2];
+                    byte gray = (byte)(0.114 * b + 0.587 * g + 0.299 * r);
+                    pixels[i] = gray;
+                    pixels[i + 1] = gray;
+                    pixels[i + 2] = gray;
+                }
+
+                BitmapSource dst = BitmapSource.Create(w, h, source.DpiX, source.DpiY, PixelFormats.Bgra32, null, pixels, stride);
+                dst.Freeze();
+                return dst;
+            }
+            catch
+            {
+                return source;
+            }
+        }
+    }
+}

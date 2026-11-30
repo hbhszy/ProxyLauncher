@@ -1,0 +1,2290 @@
+using System;
+using System.Collections.Generic;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
+using System.Windows.Input;
+using System.Windows.Markup;
+using System.Windows.Media;
+using System.Windows.Media.Effects;
+using System.Windows.Media.Imaging;
+using System.Windows.Shapes;
+
+namespace ProxyLauncher
+{
+    public sealed class ThemePalette
+    {
+        public bool IsDark;
+        public Brush WindowBg;
+        public Brush CardBg;
+        public Brush InputBg;
+        public Brush SubtleBg;
+        public Brush RunningTileBg;
+        public Brush HoverTileBg;
+        public Brush BorderBrush;
+        public Brush DividerBrush;
+        public Brush PrimaryText;
+        public Brush SecondaryText;
+        public Brush Accent;
+        public Brush AccentForeground;
+        public Brush Green;
+        public Brush Orange;
+        public Brush Red;
+        public Brush WarnBannerBg;
+        public Brush ToastBg;
+        public Brush ToggleOffBg;
+
+        public static ThemePalette Create(bool dark)
+        {
+            ThemePalette p = new ThemePalette();
+            p.IsDark = dark;
+            if (dark)
+            {
+                p.WindowBg = BrushOf(0x20, 0x20, 0x23);
+                p.CardBg = BrushOf(0x2B, 0x2B, 0x30);
+                p.InputBg = BrushOf(0x2A, 0x2A, 0x2F);
+                p.SubtleBg = BrushOf(0x14, 0xFF, 0xFF, 0xFF);
+                p.RunningTileBg = BrushOf(0x12, 0xFF, 0xFF, 0xFF);
+                p.HoverTileBg = BrushOf(0x1E, 0xFF, 0xFF, 0xFF);
+                p.BorderBrush = BrushOf(0x28, 0xFF, 0xFF, 0xFF);
+                p.DividerBrush = BrushOf(0x1A, 0xFF, 0xFF, 0xFF);
+                p.PrimaryText = BrushOf(0xF3, 0xF3, 0xF5);
+                p.SecondaryText = BrushOf(0x9E, 0x9E, 0xA6);
+                p.Accent = BrushOf(0x4C, 0xC2, 0xFF);
+                p.AccentForeground = BrushOf(0x0A, 0x18, 0x24);
+                p.Green = BrushOf(0x22, 0xC5, 0x5E);
+                p.Orange = BrushOf(0xF5, 0x9E, 0x0B);
+                p.Red = BrushOf(0xF8, 0x71, 0x71);
+                p.WarnBannerBg = BrushOf(0x24, 0xF5, 0x9E, 0x0B);
+                p.ToastBg = BrushOf(0xF2, 0x32, 0x32, 0x38);
+                p.ToggleOffBg = BrushOf(0x52, 0x52, 0x5A);
+            }
+            else
+            {
+                p.WindowBg = BrushOf(0xF8, 0xF9, 0xFB);
+                p.CardBg = BrushOf(0xFF, 0xFF, 0xFF);
+                p.InputBg = BrushOf(0xFF, 0xFF, 0xFF);
+                p.SubtleBg = BrushOf(0x0B, 0x00, 0x00, 0x00);
+                p.RunningTileBg = BrushOf(0x0C, 0x00, 0x00, 0x00);
+                p.HoverTileBg = BrushOf(0x16, 0x00, 0x00, 0x00);
+                p.BorderBrush = BrushOf(0x20, 0x00, 0x00, 0x00);
+                p.DividerBrush = BrushOf(0x14, 0x00, 0x00, 0x00);
+                p.PrimaryText = BrushOf(0x18, 0x18, 0x1B);
+                p.SecondaryText = BrushOf(0x64, 0x67, 0x6E);
+                p.Accent = BrushOf(0x00, 0x67, 0xC0);
+                p.AccentForeground = BrushOf(0xFF, 0xFF, 0xFF);
+                p.Green = BrushOf(0x16, 0xA3, 0x4A);
+                p.Orange = BrushOf(0xD9, 0x77, 0x06);
+                p.Red = BrushOf(0xDC, 0x26, 0x26);
+                p.WarnBannerBg = BrushOf(0x1A, 0xF5, 0x9E, 0x0B);
+                p.ToastBg = BrushOf(0xF6, 0xFF, 0xFF, 0xFF);
+                p.ToggleOffBg = BrushOf(0xC6, 0xC9, 0xD0);
+            }
+            return p;
+        }
+
+        private static SolidColorBrush BrushOf(byte r, byte g, byte b)
+        {
+            SolidColorBrush brush = new SolidColorBrush(Color.FromRgb(r, g, b));
+            brush.Freeze();
+            return brush;
+        }
+
+        private static SolidColorBrush BrushOf(byte a, byte r, byte g, byte b)
+        {
+            SolidColorBrush brush = new SolidColorBrush(Color.FromArgb(a, r, g, b));
+            brush.Freeze();
+            return brush;
+        }
+    }
+
+    internal static class UIFactory
+    {
+        public static readonly FontFamily UiFont = new FontFamily("Segoe UI Variable Text, Segoe UI, Microsoft YaHei UI");
+        public static readonly FontFamily MonoFont = new FontFamily("Cascadia Mono, Consolas, Microsoft YaHei UI");
+
+        public static Border Divider(ThemePalette pal)
+        {
+            Border b = new Border();
+            b.Height = 1;
+            b.Background = pal.DividerBrush;
+            b.SnapsToDevicePixels = true;
+            return b;
+        }
+
+        public static UIElement VectorIcon(string pathData, double size, Brush strokeOrFill, bool isStroke, double strokeThickness)
+        {
+            Path path = new Path();
+            path.Data = Geometry.Parse(pathData);
+            path.Width = size;
+            path.Height = size;
+            path.Stretch = Stretch.Uniform;
+            if (isStroke)
+            {
+                path.Stroke = strokeOrFill;
+                path.StrokeThickness = strokeThickness;
+                path.StrokeStartLineCap = PenLineCap.Round;
+                path.StrokeEndLineCap = PenLineCap.Round;
+                path.StrokeLineJoin = PenLineJoin.Round;
+            }
+            else
+            {
+                path.Fill = strokeOrFill;
+            }
+            return path;
+        }
+
+        public static UIElement GlobeGlyph(double size, Brush brush)
+        {
+            // Clean network globe SVG path (24x24 viewbox)
+            string data = "M12,2 A10,10 0 1,0 12,22 A10,10 0 1,0 12,2 Z M2.5,12 L21.5,12 M12,2 C15.2,5.5 15.2,18.5 12,22 C8.8,18.5 8.8,5.5 12,2 Z";
+            double thickness = size <= 10 ? 1.35 : 1.8;
+            return VectorIcon(data, size, brush, true, thickness);
+        }
+
+        public static UIElement GearGlyph(double size, Brush brush)
+        {
+            string data = "M12,15.5 A3.5,3.5 0 1,1 12,8.5 A3.5,3.5 0 1,1 12,15.5 Z M19.4,15 A1.65,1.65 0 0,0 19.73,16.82 L19.79,16.88 A2,2 0 1,1 16.96,19.71 L16.9,19.65 A1.65,1.65 0 0,0 15.08,19.32 A1.65,1.65 0 0,0 14.08,20.83 L14.08,21 A2,2 0 1,1 10.08,21 L10.08,20.91 A1.65,1.65 0 0,0 9,19.4 A1.65,1.65 0 0,0 7.18,19.73 L7.12,19.79 A2,2 0 1,1 4.29,16.96 L4.35,16.9 A1.65,1.65 0 0,0 4.68,15.08 A1.65,1.65 0 0,0 3.17,14.08 L3,14.08 A2,2 0 1,1 3,10.08 L3.09,10.08 A1.65,1.65 0 0,0 4.6,9 A1.65,1.65 0 0,0 4.27,7.18 L4.21,7.12 A2,2 0 1,1 7.04,4.29 L7.1,4.35 A1.65,1.65 0 0,0 8.92,4.68 L9,4.68 A1.65,1.65 0 0,0 10,3.17 L10,3 A2,2 0 1,1 14,3 L14,3.09 A1.65,1.65 0 0,0 15,4.6 A1.65,1.65 0 0,0 16.82,4.27 L16.88,4.21 A2,2 0 1,1 19.71,7.04 L19.65,7.1 A1.65,1.65 0 0,0 19.32,8.92 L19.32,9 A1.65,1.65 0 0,0 20.83,10 L21,10 A2,2 0 1,1 21,14 L20.91,14 A1.65,1.65 0 0,0 19.4,15 Z";
+            return VectorIcon(data, size, brush, true, 1.5);
+        }
+
+        public static UIElement ChevronLeftGlyph(double size, Brush brush)
+        {
+            return VectorIcon("M15,5 L8,12 L15,19", size, brush, true, 2.0);
+        }
+
+        public static UIElement SearchGlyph(double size, Brush brush)
+        {
+            return VectorIcon("M11,4 A7,7 0 1,0 11,18 A7,7 0 1,0 11,4 Z M16.2,16.2 L20.5,20.5", size, brush, true, 1.9);
+        }
+
+        public static UIElement PlusGlyph(double size, Brush brush)
+        {
+            return VectorIcon("M12,5 L12,19 M5,12 L19,12", size, brush, true, 1.6);
+        }
+
+        public static UIElement WarningGlyph(double size, Brush brush)
+        {
+            return VectorIcon("M12,3 L22,20 L2,20 Z M12,9 L12,14 M12,17 L12,17.2", size, brush, true, 1.8);
+        }
+
+        public static Border CreateClickableButton(
+            UIElement content,
+            ThemePalette pal,
+            Action onClick,
+            string tooltip,
+            bool isPrimary,
+            bool isDestructive,
+            bool isBordered,
+            Thickness padding,
+            double cornerRadius)
+        {
+            Border b = new Border();
+            b.CornerRadius = new CornerRadius(cornerRadius);
+            b.Padding = padding;
+            b.Cursor = Cursors.Hand;
+            b.SnapsToDevicePixels = true;
+
+            Brush normalBg = isPrimary ? pal.Accent : (isBordered ? pal.CardBg : Brushes.Transparent);
+            Brush hoverBg = isPrimary ? pal.Accent : pal.HoverTileBg;
+            b.Background = normalBg;
+            if (isBordered && !isPrimary)
+            {
+                b.BorderBrush = pal.BorderBrush;
+                b.BorderThickness = new Thickness(1);
+            }
+            if (!string.IsNullOrEmpty(tooltip)) b.ToolTip = tooltip;
+
+            TextBlock tb = content as TextBlock;
+            if (tb != null)
+            {
+                if (isPrimary) tb.Foreground = pal.AccentForeground;
+                else if (isDestructive) tb.Foreground = pal.Red;
+            }
+            b.Child = content;
+
+            b.MouseEnter += delegate(object s, MouseEventArgs e)
+            {
+                if (isPrimary) b.Opacity = 0.88;
+                else b.Background = hoverBg;
+            };
+            b.MouseLeave += delegate(object s, MouseEventArgs e)
+            {
+                if (isPrimary) b.Opacity = 1.0;
+                else b.Background = normalBg;
+            };
+            b.MouseLeftButtonUp += delegate(object s, MouseButtonEventArgs e)
+            {
+                e.Handled = true;
+                if (onClick != null) onClick();
+            };
+
+            return b;
+        }
+
+        public static Border CreateTextButton(
+            string text,
+            ThemePalette pal,
+            Action onClick,
+            double fontSize,
+            bool isPrimary,
+            bool isDestructive,
+            bool isBordered,
+            string tooltip)
+        {
+            TextBlock tb = new TextBlock();
+            tb.Text = text;
+            tb.FontFamily = UiFont;
+            tb.FontSize = fontSize;
+            tb.FontWeight = isPrimary ? FontWeights.SemiBold : FontWeights.Normal;
+            tb.Foreground = isPrimary ? pal.AccentForeground : (isDestructive ? pal.Red : pal.PrimaryText);
+            tb.VerticalAlignment = VerticalAlignment.Center;
+            tb.HorizontalAlignment = HorizontalAlignment.Center;
+
+            Thickness pad = isPrimary || isBordered ? new Thickness(10, 4, 10, 4) : new Thickness(6, 3, 6, 3);
+            return CreateClickableButton(tb, pal, onClick, tooltip, isPrimary, isDestructive, isBordered, pad, 6);
+        }
+
+        public static Border CreateBackButton(string label, ThemePalette pal, Action onClick)
+        {
+            StackPanel sp = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            UIElement chev = ChevronLeftGlyph(11, pal.PrimaryText);
+            FrameworkElement chevFe = chev as FrameworkElement;
+            if (chevFe != null) chevFe.Margin = new Thickness(0, 0, 3, 0);
+            sp.Children.Add(chev);
+
+            TextBlock tb = new TextBlock();
+            tb.Text = label;
+            tb.FontFamily = UiFont;
+            tb.FontSize = 12.5;
+            tb.Foreground = pal.PrimaryText;
+            tb.VerticalAlignment = VerticalAlignment.Center;
+            sp.Children.Add(tb);
+
+            return CreateClickableButton(sp, pal, onClick, null, false, false, false, new Thickness(4, 3, 6, 3), 6);
+        }
+
+        public static Border CreateToggleSwitch(bool isOn, ThemePalette pal, Action<bool> onToggle, string tooltip)
+        {
+            Border track = new Border();
+            track.Width = 34;
+            track.Height = 18;
+            track.CornerRadius = new CornerRadius(9);
+            track.Background = isOn ? pal.Accent : pal.ToggleOffBg;
+            track.Cursor = Cursors.Hand;
+            track.VerticalAlignment = VerticalAlignment.Center;
+            if (!string.IsNullOrEmpty(tooltip)) track.ToolTip = tooltip;
+
+            Canvas c = new Canvas { Width = 34, Height = 18 };
+            Ellipse knob = new Ellipse();
+            knob.Width = 12;
+            knob.Height = 12;
+            knob.Fill = Brushes.White;
+            Canvas.SetTop(knob, 3);
+            Canvas.SetLeft(knob, isOn ? 19 : 3);
+            c.Children.Add(knob);
+            track.Child = c;
+
+            bool current = isOn;
+            track.MouseLeftButtonUp += delegate(object s, MouseButtonEventArgs e)
+            {
+                e.Handled = true;
+                current = !current;
+                track.Background = current ? pal.Accent : pal.ToggleOffBg;
+                Canvas.SetLeft(knob, current ? 19 : 3);
+                if (onToggle != null) onToggle(current);
+            };
+            return track;
+        }
+
+        public static Border CreateSegmentedControl(
+            string[] labels,
+            int selectedIndex,
+            ThemePalette pal,
+            Action<int> onSelected)
+        {
+            Border outer = new Border();
+            outer.CornerRadius = new CornerRadius(7);
+            outer.Background = pal.SubtleBg;
+            outer.Padding = new Thickness(2);
+
+            UniformGrid grid = new UniformGrid { Rows = 1, Columns = labels.Length };
+            Border[] tabs = new Border[labels.Length];
+            TextBlock[] texts = new TextBlock[labels.Length];
+            int current = selectedIndex;
+
+            Action updateVisuals = delegate()
+            {
+                for (int i = 0; i < tabs.Length; i++)
+                {
+                    bool active = (i == current);
+                    tabs[i].Background = active ? pal.CardBg : Brushes.Transparent;
+                    tabs[i].BorderBrush = active ? pal.BorderBrush : Brushes.Transparent;
+                    tabs[i].BorderThickness = new Thickness(active ? 1 : 0);
+                    texts[i].Foreground = active ? pal.PrimaryText : pal.SecondaryText;
+                    texts[i].FontWeight = active ? FontWeights.SemiBold : FontWeights.Normal;
+                }
+            };
+
+            for (int i = 0; i < labels.Length; i++)
+            {
+                int idx = i;
+                Border tab = new Border();
+                tab.CornerRadius = new CornerRadius(5);
+                tab.Padding = new Thickness(6, 4, 6, 4);
+                tab.Cursor = Cursors.Hand;
+
+                TextBlock tb = new TextBlock();
+                tb.Text = labels[i];
+                tb.FontFamily = UiFont;
+                tb.FontSize = 11;
+                tb.HorizontalAlignment = HorizontalAlignment.Center;
+                tb.VerticalAlignment = VerticalAlignment.Center;
+                tb.TextTrimming = TextTrimming.CharacterEllipsis;
+                tab.Child = tb;
+
+                tab.MouseLeftButtonUp += delegate(object s, MouseButtonEventArgs e)
+                {
+                    e.Handled = true;
+                    if (current != idx)
+                    {
+                        current = idx;
+                        updateVisuals();
+                        if (onSelected != null) onSelected(idx);
+                    }
+                };
+
+                tabs[i] = tab;
+                texts[i] = tb;
+                grid.Children.Add(tab);
+            }
+
+            updateVisuals();
+            outer.Child = grid;
+            return outer;
+        }
+
+        public static Border CreateRoundedTextBox(
+            string initialText,
+            string placeholder,
+            ThemePalette pal,
+            bool monospace,
+            out TextBox textBox)
+        {
+            Border box = new Border();
+            box.CornerRadius = new CornerRadius(6);
+            box.Background = pal.InputBg;
+            box.BorderBrush = pal.BorderBrush;
+            box.BorderThickness = new Thickness(1);
+            box.Padding = new Thickness(8, 5, 8, 5);
+
+            Grid g = new Grid();
+
+            TextBlock ph = new TextBlock();
+            ph.Text = placeholder ?? "";
+            ph.FontFamily = monospace ? MonoFont : UiFont;
+            ph.FontSize = 12;
+            ph.Foreground = pal.SecondaryText;
+            ph.Opacity = 0.65;
+            ph.IsHitTestVisible = false;
+            ph.VerticalAlignment = VerticalAlignment.Center;
+            ph.Visibility = string.IsNullOrEmpty(initialText) ? Visibility.Visible : Visibility.Collapsed;
+
+            TextBox tb = new TextBox();
+            tb.Text = initialText ?? "";
+            tb.FontFamily = monospace ? MonoFont : UiFont;
+            tb.FontSize = 12;
+            tb.Foreground = pal.PrimaryText;
+            tb.CaretBrush = pal.PrimaryText;
+            tb.Background = Brushes.Transparent;
+            tb.BorderThickness = new Thickness(0);
+            tb.VerticalContentAlignment = VerticalAlignment.Center;
+            tb.Padding = new Thickness(0);
+
+            tb.TextChanged += delegate(object s, TextChangedEventArgs e)
+            {
+                ph.Visibility = string.IsNullOrEmpty(tb.Text) ? Visibility.Visible : Visibility.Collapsed;
+            };
+            tb.GotFocus += delegate(object s, RoutedEventArgs e)
+            {
+                box.BorderBrush = pal.Accent;
+            };
+            tb.LostFocus += delegate(object s, RoutedEventArgs e)
+            {
+                box.BorderBrush = pal.BorderBrush;
+            };
+
+            g.Children.Add(ph);
+            g.Children.Add(tb);
+            box.Child = g;
+            textBox = tb;
+            return box;
+        }
+
+        public static StackPanel CreateStyledCheckbox(string label, bool isChecked, ThemePalette pal, Action<bool> onChanged)
+        {
+            StackPanel sp = new StackPanel();
+            sp.Orientation = Orientation.Horizontal;
+            sp.Cursor = Cursors.Hand;
+            sp.VerticalAlignment = VerticalAlignment.Center;
+
+            Border box = new Border();
+            box.Width = 16;
+            box.Height = 16;
+            box.CornerRadius = new CornerRadius(4);
+            box.Margin = new Thickness(0, 0, 8, 0);
+            box.VerticalAlignment = VerticalAlignment.Center;
+
+            Path check = new Path();
+            check.Data = Geometry.Parse("M3,8 L6.5,11.5 L13,4.5");
+            check.Stroke = pal.AccentForeground;
+            check.StrokeThickness = 2;
+            check.StrokeStartLineCap = PenLineCap.Round;
+            check.StrokeEndLineCap = PenLineCap.Round;
+            check.StrokeLineJoin = PenLineJoin.Round;
+            box.Child = check;
+
+            bool state = isChecked;
+            Action refresh = delegate()
+            {
+                box.Background = state ? pal.Accent : pal.InputBg;
+                box.BorderBrush = state ? pal.Accent : pal.BorderBrush;
+                box.BorderThickness = new Thickness(1);
+                check.Visibility = state ? Visibility.Visible : Visibility.Collapsed;
+            };
+            refresh();
+
+            TextBlock tb = new TextBlock();
+            tb.Text = label;
+            tb.FontFamily = UiFont;
+            tb.FontSize = 12;
+            tb.Foreground = pal.PrimaryText;
+            tb.VerticalAlignment = VerticalAlignment.Center;
+            tb.TextWrapping = TextWrapping.Wrap;
+
+            sp.Children.Add(box);
+            sp.Children.Add(tb);
+
+            sp.MouseLeftButtonUp += delegate(object s, MouseButtonEventArgs e)
+            {
+                e.Handled = true;
+                state = !state;
+                refresh();
+                if (onChanged != null) onChanged(state);
+            };
+            return sp;
+        }
+
+        public static ScrollViewer CreateScrollViewer(UIElement content)
+        {
+            ScrollViewer sv = new ScrollViewer();
+            sv.VerticalScrollBarVisibility = ScrollBarVisibility.Auto;
+            sv.HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled;
+            sv.PanningMode = PanningMode.VerticalOnly;
+            sv.Content = content;
+            return sv;
+        }
+    }
+
+    public sealed class PopoverRootControl : Border
+    {
+        private readonly AppViewModel _vm;
+        private ThemePalette _palette;
+        private ActiveScreenKind _renderedScreenKind;
+        private string _renderedAppDetailPath = "";
+        private UIElement _currentView;
+        private LogsScreenView _activeLogsView;
+
+        public PopoverRootControl(AppViewModel vm)
+        {
+            _vm = vm;
+            _palette = ThemePalette.Create(Win32Interop.IsAppsDarkTheme());
+
+            CornerRadius = new CornerRadius(10);
+            BorderThickness = new Thickness(1);
+            SnapsToDevicePixels = true;
+            ApplyThemeChrome();
+
+            _vm.StateChanged += OnVmStateChanged;
+            _vm.LogsUpdated += OnVmLogsUpdated;
+
+            RenderScreen(true);
+        }
+
+        public bool IsDarkTheme { get { return _palette.IsDark; } }
+
+        public void RefreshTheme()
+        {
+            bool dark = Win32Interop.IsAppsDarkTheme();
+            if (dark != _palette.IsDark)
+            {
+                _palette = ThemePalette.Create(dark);
+                ApplyThemeChrome();
+                RenderScreen(true);
+            }
+        }
+
+        private void ApplyThemeChrome()
+        {
+            Background = _palette.WindowBg;
+            BorderBrush = _palette.BorderBrush;
+            ApplyThemedControlResources();
+        }
+
+        private void ApplyThemedControlResources()
+        {
+            try
+            {
+                string thumbHex = _palette.IsDark ? "#40FFFFFF" : "#38000000";
+                string thumbHoverHex = _palette.IsDark ? "#66FFFFFF" : "#58000000";
+                string menuBg = _palette.IsDark ? "#2C2C30" : "#FFFFFF";
+                string menuBorder = _palette.IsDark ? "#38FFFFFF" : "#22000000";
+                string menuFg = _palette.IsDark ? "#F3F3F5" : "#18181B";
+                string menuHover = _palette.IsDark ? "#1CFFFFFF" : "#10000000";
+                string sepColor = _palette.IsDark ? "#1CFFFFFF" : "#16000000";
+
+                string xaml =
+                    "<ResourceDictionary xmlns=\"http://schemas.microsoft.com/winfx/2006/xaml/presentation\" xmlns:x=\"http://schemas.microsoft.com/winfx/2006/xaml\">" +
+                    "  <Style x:Key=\"SlimScrollBarStyle\" TargetType=\"{x:Type ScrollBar}\">" +
+                    "    <Setter Property=\"Width\" Value=\"8\"/>" +
+                    "    <Setter Property=\"MinWidth\" Value=\"8\"/>" +
+                    "    <Setter Property=\"Background\" Value=\"Transparent\"/>" +
+                    "    <Setter Property=\"Template\">" +
+                    "      <Setter.Value>" +
+                    "        <ControlTemplate TargetType=\"{x:Type ScrollBar}\">" +
+                    "          <Grid Background=\"Transparent\" Margin=\"0,4,2,4\">" +
+                    "            <Track x:Name=\"PART_Track\" IsDirectionReversed=\"True\">" +
+                    "              <Track.Thumb>" +
+                    "                <Thumb>" +
+                    "                  <Thumb.Template>" +
+                    "                    <ControlTemplate TargetType=\"{x:Type Thumb}\">" +
+                    "                      <Border x:Name=\"Pill\" CornerRadius=\"3\" Background=\"" + thumbHex + "\" Margin=\"1,0\"/>" +
+                    "                      <ControlTemplate.Triggers>" +
+                    "                        <Trigger Property=\"IsMouseOver\" Value=\"True\">" +
+                    "                          <Setter TargetName=\"Pill\" Property=\"Background\" Value=\"" + thumbHoverHex + "\"/>" +
+                    "                        </Trigger>" +
+                    "                      </ControlTemplate.Triggers>" +
+                    "                    </ControlTemplate>" +
+                    "                  </Thumb.Template>" +
+                    "                </Thumb>" +
+                    "              </Track.Thumb>" +
+                    "            </Track>" +
+                    "          </Grid>" +
+                    "        </ControlTemplate>" +
+                    "      </Setter.Value>" +
+                    "    </Setter>" +
+                    "  </Style>" +
+                    "  <Style TargetType=\"{x:Type ScrollViewer}\">" +
+                    "    <Setter Property=\"Template\">" +
+                    "      <Setter.Value>" +
+                    "        <ControlTemplate TargetType=\"{x:Type ScrollViewer}\">" +
+                    "          <Grid>" +
+                    "            <ScrollContentPresenter CanContentScroll=\"{TemplateBinding CanContentScroll}\"/>" +
+                    "            <ScrollBar x:Name=\"PART_VerticalScrollBar\" Orientation=\"Vertical\" HorizontalAlignment=\"Right\" " +
+                    "              Style=\"{StaticResource SlimScrollBarStyle}\" " +
+                    "              Value=\"{TemplateBinding VerticalOffset}\" Maximum=\"{TemplateBinding ScrollableHeight}\" " +
+                    "              ViewportSize=\"{TemplateBinding ViewportHeight}\" Visibility=\"{TemplateBinding ComputedVerticalScrollBarVisibility}\"/>" +
+                    "          </Grid>" +
+                    "        </ControlTemplate>" +
+                    "      </Setter.Value>" +
+                    "    </Setter>" +
+                    "  </Style>" +
+                    "  <Style TargetType=\"{x:Type ContextMenu}\">" +
+                    "    <Setter Property=\"Background\" Value=\"" + menuBg + "\"/>" +
+                    "    <Setter Property=\"BorderBrush\" Value=\"" + menuBorder + "\"/>" +
+                    "    <Setter Property=\"BorderThickness\" Value=\"1\"/>" +
+                    "    <Setter Property=\"Foreground\" Value=\"" + menuFg + "\"/>" +
+                    "    <Setter Property=\"Padding\" Value=\"4\"/>" +
+                    "    <Setter Property=\"Template\">" +
+                    "      <Setter.Value>" +
+                    "        <ControlTemplate TargetType=\"{x:Type ContextMenu}\">" +
+                    "          <Border Background=\"{TemplateBinding Background}\" BorderBrush=\"{TemplateBinding BorderBrush}\" BorderThickness=\"1\" CornerRadius=\"8\" Padding=\"4\">" +
+                    "            <StackPanel IsItemsHost=\"True\" KeyboardNavigation.DirectionalNavigation=\"Cycle\"/>" +
+                    "          </Border>" +
+                    "        </ControlTemplate>" +
+                    "      </Setter.Value>" +
+                    "    </Setter>" +
+                    "  </Style>" +
+                    "  <Style TargetType=\"{x:Type MenuItem}\">" +
+                    "    <Setter Property=\"Foreground\" Value=\"" + menuFg + "\"/>" +
+                    "    <Setter Property=\"Padding\" Value=\"10,6\"/>" +
+                    "    <Setter Property=\"Template\">" +
+                    "      <Setter.Value>" +
+                    "        <ControlTemplate TargetType=\"{x:Type MenuItem}\">" +
+                    "          <Border x:Name=\"ItemBg\" Background=\"Transparent\" CornerRadius=\"5\" Padding=\"{TemplateBinding Padding}\" Margin=\"0,1\">" +
+                    "            <ContentPresenter ContentSource=\"Header\" RecognizesAccessKey=\"True\" VerticalAlignment=\"Center\"/>" +
+                    "          </Border>" +
+                    "          <ControlTemplate.Triggers>" +
+                    "            <Trigger Property=\"IsHighlighted\" Value=\"True\">" +
+                    "              <Setter TargetName=\"ItemBg\" Property=\"Background\" Value=\"" + menuHover + "\"/>" +
+                    "            </Trigger>" +
+                    "          </ControlTemplate.Triggers>" +
+                    "        </ControlTemplate>" +
+                    "      </Setter.Value>" +
+                    "    </Setter>" +
+                    "  </Style>" +
+                    "  <Style TargetType=\"{x:Type Separator}\">" +
+                    "    <Setter Property=\"Margin\" Value=\"6,4\"/>" +
+                    "    <Setter Property=\"Template\">" +
+                    "      <Setter.Value>" +
+                    "        <ControlTemplate TargetType=\"{x:Type Separator}\">" +
+                    "          <Border Height=\"1\" Background=\"" + sepColor + "\"/>" +
+                    "        </ControlTemplate>" +
+                    "      </Setter.Value>" +
+                    "    </Setter>" +
+                    "  </Style>" +
+                    "  <Style TargetType=\"{x:Type ToolTip}\">" +
+                    "    <Setter Property=\"Background\" Value=\"" + menuBg + "\"/>" +
+                    "    <Setter Property=\"BorderBrush\" Value=\"" + menuBorder + "\"/>" +
+                    "    <Setter Property=\"BorderThickness\" Value=\"1\"/>" +
+                    "    <Setter Property=\"Foreground\" Value=\"" + menuFg + "\"/>" +
+                    "    <Setter Property=\"Padding\" Value=\"8,5\"/>" +
+                    "    <Setter Property=\"FontSize\" Value=\"11\"/>" +
+                    "  </Style>" +
+                    "</ResourceDictionary>";
+
+                ResourceDictionary rd = (ResourceDictionary)XamlReader.Parse(xaml);
+                Resources.MergedDictionaries.Clear();
+                Resources.MergedDictionaries.Add(rd);
+                if (Application.Current != null)
+                {
+                    Application.Current.Resources.MergedDictionaries.Clear();
+                    Application.Current.Resources.MergedDictionaries.Add(rd);
+                }
+            }
+            catch { }
+        }
+
+        private void OnVmStateChanged()
+        {
+            bool screenSwitched = (_vm.ActiveScreen.Kind != _renderedScreenKind)
+                || (_vm.ActiveScreen.Kind == ActiveScreenKind.AppDetail
+                    && !string.Equals(_vm.ActiveScreen.AppPath, _renderedAppDetailPath, StringComparison.OrdinalIgnoreCase));
+
+            if (screenSwitched)
+            {
+                RenderScreen(true);
+                return;
+            }
+
+            // On Home screen, refresh full grid/header/toast live.
+            // On AddApps/Settings/AppDetail, avoid recreating TextBoxes so typing/IME is never interrupted!
+            if (_vm.ActiveScreen.Kind == ActiveScreenKind.Apps)
+            {
+                RenderScreen(false);
+            }
+            else if (_vm.ActiveScreen.Kind == ActiveScreenKind.AddApps)
+            {
+                AddAppsScreenView addView = _currentView as AddAppsScreenView;
+                if (addView != null) addView.RefreshCandidates();
+            }
+            else if (_vm.ActiveScreen.Kind == ActiveScreenKind.Settings)
+            {
+                GlobalSettingsScreenView settingsView = _currentView as GlobalSettingsScreenView;
+                if (settingsView != null) settingsView.RefreshLaunchAtLoginUi();
+            }
+        }
+
+        private void OnVmLogsUpdated()
+        {
+            if (_vm.ActiveScreen.Kind == ActiveScreenKind.Logs && _activeLogsView != null)
+            {
+                _activeLogsView.RefreshLogs();
+            }
+        }
+
+        private void RenderScreen(bool forceRecreate)
+        {
+            _renderedScreenKind = _vm.ActiveScreen.Kind;
+            _renderedAppDetailPath = _vm.ActiveScreen.AppPath;
+            _activeLogsView = null;
+
+            switch (_vm.ActiveScreen.Kind)
+            {
+                case ActiveScreenKind.Apps:
+                    _currentView = BuildMinimalHomeView();
+                    break;
+                case ActiveScreenKind.AddApps:
+                    _currentView = new AddAppsScreenView(_vm, _palette);
+                    break;
+                case ActiveScreenKind.Settings:
+                    _currentView = new GlobalSettingsScreenView(_vm, _palette);
+                    break;
+                case ActiveScreenKind.Logs:
+                    _activeLogsView = new LogsScreenView(_vm, _palette);
+                    _currentView = _activeLogsView;
+                    break;
+                case ActiveScreenKind.AppDetail:
+                    AppEntry entry = _vm.FindAppByPath(_vm.ActiveScreen.AppPath);
+                    if (entry != null)
+                    {
+                        _currentView = new AppDetailScreenView(_vm, entry, _palette);
+                    }
+                    else
+                    {
+                        _renderedScreenKind = ActiveScreenKind.Apps;
+                        _currentView = BuildMinimalHomeView();
+                    }
+                    break;
+            }
+
+            Child = _currentView;
+        }
+
+        // ── Screen 1: Minimal Home View (4-column icon grid) ─────────────────
+
+        private UIElement BuildMinimalHomeView()
+        {
+            DockPanel root = new DockPanel { LastChildFill = true };
+
+            // Top Header
+            UIElement header = BuildHeaderBar();
+            DockPanel.SetDock(header, Dock.Top);
+            root.Children.Add(header);
+
+            Border d1 = UIFactory.Divider(_palette);
+            DockPanel.SetDock(d1, Dock.Top);
+            root.Children.Add(d1);
+
+            // Pending Alert Banner
+            if (_vm.PendingAlert != null)
+            {
+                UIElement alertBanner = BuildPendingAlertBanner(_vm.PendingAlert);
+                DockPanel.SetDock(alertBanner, Dock.Top);
+                root.Children.Add(alertBanner);
+                Border d2 = UIFactory.Divider(_palette);
+                DockPanel.SetDock(d2, Dock.Top);
+                root.Children.Add(d2);
+            }
+
+            // Admin Elevation Banner (Windows-specific: WinDivert needs Admin)
+            if (_vm.IsProxyBridgeInstalled && _vm.Config.ProxyBridgeEnabled && !_vm.IsAdmin)
+            {
+                UIElement adminBanner = BuildAdminBanner();
+                DockPanel.SetDock(adminBanner, Dock.Top);
+                root.Children.Add(adminBanner);
+                Border dAdmin = UIFactory.Divider(_palette);
+                DockPanel.SetDock(dAdmin, Dock.Top);
+                root.Children.Add(dAdmin);
+            }
+
+            // Engine Error Banner
+            if (_vm.PbState.Kind == ProxyBridgeEngineStateKind.Error
+                && _vm.IsProxyBridgeInstalled && _vm.Config.ProxyBridgeEnabled)
+            {
+                UIElement errBanner = BuildErrorBanner(_vm.PbState.ErrorMessage);
+                DockPanel.SetDock(errBanner, Dock.Top);
+                root.Children.Add(errBanner);
+                Border dErr = UIFactory.Divider(_palette);
+                DockPanel.SetDock(dErr, Dock.Top);
+                root.Children.Add(dErr);
+            }
+
+            // Grid + Toast Overlay
+            Grid bodyHost = new Grid();
+
+            UniformGrid grid = new UniformGrid();
+            grid.Columns = 4;
+            grid.Margin = new Thickness(10, 10, 10, 10);
+            grid.VerticalAlignment = VerticalAlignment.Top;
+
+            List<AppEntry> managed = _vm.ManagedApps;
+            for (int i = 0; i < managed.Count; i++)
+            {
+                grid.Children.Add(BuildAppGridTile(managed[i]));
+            }
+            grid.Children.Add(BuildAddAppGridTile());
+
+            ScrollViewer sv = UIFactory.CreateScrollViewer(grid);
+            bodyHost.Children.Add(sv);
+
+            // Toast Overlay
+            if (_vm.Toast != null)
+            {
+                Border toastPill = BuildToastPill(_vm.Toast);
+                toastPill.VerticalAlignment = VerticalAlignment.Bottom;
+                toastPill.HorizontalAlignment = HorizontalAlignment.Center;
+                toastPill.Margin = new Thickness(10, 0, 10, 8);
+                toastPill.IsHitTestVisible = false;
+                bodyHost.Children.Add(toastPill);
+            }
+
+            root.Children.Add(bodyHost);
+            return root;
+        }
+
+        private UIElement BuildHeaderBar()
+        {
+            Grid g = new Grid();
+            g.Margin = new Thickness(14, 10, 12, 9);
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            StackPanel left = new StackPanel { Orientation = Orientation.Vertical };
+            TextBlock title = new TextBlock();
+            title.Text = "ProxyLauncher";
+            title.FontFamily = UIFactory.UiFont;
+            title.FontSize = 13.5;
+            title.FontWeight = FontWeights.SemiBold;
+            title.Foreground = _palette.PrimaryText;
+            left.Children.Add(title);
+
+            // Clickable status line
+            StackPanel statusLine = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                Margin = new Thickness(0, 2, 0, 0),
+                Cursor = Cursors.Hand,
+                ToolTip = "点击重新检测代理端口"
+            };
+            Ellipse dot = new Ellipse
+            {
+                Width = 6,
+                Height = 6,
+                Fill = GetStatusDotColor(),
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(0, 1, 5, 0)
+            };
+            TextBlock statusTxt = new TextBlock
+            {
+                Text = GetStatusText(),
+                FontFamily = UIFactory.UiFont,
+                FontSize = 11,
+                Foreground = _palette.SecondaryText,
+                TextTrimming = TextTrimming.CharacterEllipsis
+            };
+            statusLine.Children.Add(dot);
+            statusLine.Children.Add(statusTxt);
+            statusLine.MouseLeftButtonUp += delegate(object s, MouseButtonEventArgs e)
+            {
+                e.Handled = true;
+                System.Threading.Tasks.Task.Run(async delegate() { await _vm.CheckProxyAsync(); });
+            };
+            left.Children.Add(statusLine);
+            Grid.SetColumn(left, 0);
+            g.Children.Add(left);
+
+            // Right controls: ProxyBridge switch + Settings gear
+            StackPanel right = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+
+            if (_vm.IsProxyBridgeInstalled)
+            {
+                string tip = _vm.Config.ProxyBridgeEnabled
+                    ? "点击暂停系统级分流（开 Clash TUN 前请先关闭）"
+                    : "点击开启系统级分流";
+                Border sw = UIFactory.CreateToggleSwitch(
+                    _vm.Config.ProxyBridgeEnabled,
+                    _palette,
+                    delegate(bool on) { _vm.SetProxyBridgeMasterEnabled(on); },
+                    tip);
+                sw.Margin = new Thickness(0, 0, 8, 0);
+                right.Children.Add(sw);
+            }
+
+            UIElement gear = UIFactory.GearGlyph(14, _palette.PrimaryText);
+            Border gearBtn = UIFactory.CreateClickableButton(
+                gear,
+                _palette,
+                delegate() { _vm.NavigateTo(ActiveScreen.Settings()); },
+                "设置",
+                false, false, false,
+                new Thickness(5), 6);
+            right.Children.Add(gearBtn);
+
+            Grid.SetColumn(right, 1);
+            g.Children.Add(right);
+            return g;
+        }
+
+        private Brush GetStatusDotColor()
+        {
+            if (_vm.IsProxyBridgeInstalled && _vm.Config.ProxyBridgeEnabled)
+            {
+                if (_vm.PbState.Kind == ProxyBridgeEngineStateKind.NeedAdmin || _vm.PbState.Kind == ProxyBridgeEngineStateKind.Error)
+                {
+                    return _palette.Orange;
+                }
+            }
+            if (!_vm.ProxyStatus.IsOnline)
+            {
+                return _vm.ProxyStatus.Kind == ProxyStatusKind.Checking ? _palette.SecondaryText : _palette.Orange;
+            }
+            if (_vm.IsProxyBridgeInstalled)
+            {
+                if (!_vm.Config.ProxyBridgeEnabled) return _palette.SecondaryText;
+                switch (_vm.PbState.Kind)
+                {
+                    case ProxyBridgeEngineStateKind.Running: return _palette.Green;
+                    case ProxyBridgeEngineStateKind.Starting: return _palette.Accent;
+                    case ProxyBridgeEngineStateKind.NeedAdmin:
+                    case ProxyBridgeEngineStateKind.Error:
+                        return _palette.Orange;
+                    default: return _palette.SecondaryText;
+                }
+            }
+            return _palette.Green;
+        }
+
+        private string GetStatusText()
+        {
+            if (_vm.ProxyStatus.Kind == ProxyStatusKind.Offline)
+            {
+                return string.Format("代理未连接 {0}:{1}", _vm.ProxyStatus.Host, _vm.ProxyStatus.Port);
+            }
+            if (_vm.ProxyStatus.Kind == ProxyStatusKind.Invalid)
+            {
+                return _vm.ProxyStatus.Label;
+            }
+            if (_vm.IsProxyBridgeInstalled)
+            {
+                if (!_vm.Config.ProxyBridgeEnabled) return "已暂停";
+                switch (_vm.PbState.Kind)
+                {
+                    case ProxyBridgeEngineStateKind.NeedAdmin:
+                        return "需要管理员权限";
+                    case ProxyBridgeEngineStateKind.Starting:
+                        return "正在应用规则...";
+                    case ProxyBridgeEngineStateKind.Running:
+                        if (_vm.ProxyStatus.Kind == ProxyStatusKind.Online)
+                        {
+                            return string.Format("{0}:{1}", _vm.ProxyStatus.Host, _vm.ProxyStatus.Port);
+                        }
+                        return "运行中";
+                    case ProxyBridgeEngineStateKind.Error:
+                        return "引擎异常";
+                    default:
+                        return "已暂停";
+                }
+            }
+            return _vm.ProxyStatus.Label;
+        }
+
+        private UIElement BuildAdminBanner()
+        {
+            Border banner = new Border
+            {
+                Background = _palette.WarnBannerBg,
+                Padding = new Thickness(12, 6, 12, 6)
+            };
+            DockPanel dp = new DockPanel { LastChildFill = true };
+
+            Border btn = UIFactory.CreateTextButton(
+                "以管理员重启",
+                _palette,
+                delegate() { _vm.TriggerRestartAsAdmin(); },
+                11, true, false, false, "以管理员权限重启以驱动 ProxyBridge WinDivert");
+            DockPanel.SetDock(btn, Dock.Right);
+            dp.Children.Add(btn);
+
+            StackPanel left = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            UIElement warn = UIFactory.WarningGlyph(12, _palette.Orange);
+            FrameworkElement warnFe = warn as FrameworkElement;
+            if (warnFe != null) warnFe.Margin = new Thickness(0, 0, 6, 0);
+            left.Children.Add(warn);
+            left.Children.Add(new TextBlock
+            {
+                Text = "系统级分流需管理员权限",
+                FontFamily = UIFactory.UiFont,
+                FontSize = 11,
+                Foreground = _palette.PrimaryText,
+                VerticalAlignment = VerticalAlignment.Center
+            });
+            dp.Children.Add(left);
+
+            banner.Child = dp;
+            return banner;
+        }
+
+        private UIElement BuildErrorBanner(string msg)
+        {
+            Border banner = new Border
+            {
+                Background = _palette.WarnBannerBg,
+                Padding = new Thickness(12, 6, 12, 6)
+            };
+            DockPanel dp = new DockPanel { LastChildFill = true };
+
+            Border retryBtn = UIFactory.CreateTextButton(
+                "重试",
+                _palette,
+                delegate() { System.Threading.Tasks.Task.Run(async delegate() { await _vm.ApplyProxyBridgeNowAsync(); }); },
+                11, false, false, true, null);
+            retryBtn.Margin = new Thickness(8, 0, 0, 0);
+            DockPanel.SetDock(retryBtn, Dock.Right);
+            dp.Children.Add(retryBtn);
+
+            StackPanel left = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            UIElement warn = UIFactory.WarningGlyph(12, _palette.Orange);
+            FrameworkElement warnFe = warn as FrameworkElement;
+            if (warnFe != null) warnFe.Margin = new Thickness(0, 0, 6, 0);
+            left.Children.Add(warn);
+            left.Children.Add(new TextBlock
+            {
+                Text = msg,
+                FontFamily = UIFactory.UiFont,
+                FontSize = 11,
+                Foreground = _palette.SecondaryText,
+                TextWrapping = TextWrapping.Wrap,
+                MaxHeight = 32,
+                TextTrimming = TextTrimming.CharacterEllipsis
+            });
+            dp.Children.Add(left);
+
+            banner.Child = dp;
+            return banner;
+        }
+
+        private UIElement BuildPendingAlertBanner(PendingActionAlert alert)
+        {
+            Border banner = new Border
+            {
+                Background = _palette.WarnBannerBg,
+                Padding = new Thickness(12, 8, 12, 8)
+            };
+            StackPanel sp = new StackPanel { Orientation = Orientation.Vertical };
+
+            if (alert.Reason == PendingAlertReasonKind.ProxyOffline)
+            {
+                sp.Children.Add(new TextBlock
+                {
+                    Text = string.Format("代理端口未连接，仍要启动「{0}」吗？", alert.Entry.Name),
+                    FontFamily = UIFactory.UiFont,
+                    FontSize = 11.5,
+                    Foreground = _palette.PrimaryText,
+                    Margin = new Thickness(0, 0, 0, 6)
+                });
+                DockPanel actions = new DockPanel();
+                Border cancelBtn = UIFactory.CreateTextButton("取消", _palette, delegate() { _vm.DismissPendingAlert(); }, 11, false, false, false, null);
+                DockPanel.SetDock(cancelBtn, Dock.Right);
+                actions.Children.Add(cancelBtn);
+
+                StackPanel leftBtns = new StackPanel { Orientation = Orientation.Horizontal };
+                Border proxyBtn = UIFactory.CreateTextButton("仍走代理", _palette, delegate()
+                {
+                    _vm.DismissPendingAlert();
+                    System.Threading.Tasks.Task.Run(async delegate() { await _vm.ExecuteLaunchAsync(alert.Entry, true, alert.RestartIfRunning, false); });
+                }, 11, false, false, true, null);
+                proxyBtn.Margin = new Thickness(0, 0, 6, 0);
+                leftBtns.Children.Add(proxyBtn);
+
+                Border directBtn = UIFactory.CreateTextButton("直连", _palette, delegate()
+                {
+                    _vm.DismissPendingAlert();
+                    System.Threading.Tasks.Task.Run(async delegate() { await _vm.ExecuteLaunchAsync(alert.Entry, false, alert.RestartIfRunning, false); });
+                }, 11, false, false, true, null);
+                leftBtns.Children.Add(directBtn);
+                actions.Children.Add(leftBtns);
+                sp.Children.Add(actions);
+            }
+            else
+            {
+                sp.Children.Add(new TextBlock
+                {
+                    Text = string.Format("「{0}」未响应退出。", alert.Entry.Name),
+                    FontFamily = UIFactory.UiFont,
+                    FontSize = 11.5,
+                    Foreground = _palette.PrimaryText,
+                    Margin = new Thickness(0, 0, 0, 6)
+                });
+                DockPanel actions = new DockPanel();
+                Border cancelBtn = UIFactory.CreateTextButton("取消", _palette, delegate() { _vm.DismissPendingAlert(); }, 11, false, false, false, null);
+                DockPanel.SetDock(cancelBtn, Dock.Right);
+                actions.Children.Add(cancelBtn);
+
+                Border forceBtn = UIFactory.CreateTextButton("强制重启", _palette, delegate()
+                {
+                    _vm.DismissPendingAlert();
+                    System.Threading.Tasks.Task.Run(async delegate() { await _vm.ExecuteLaunchAsync(alert.Entry, alert.UseProxy, true, true); });
+                }, 11, false, true, true, null);
+                actions.Children.Add(forceBtn);
+                sp.Children.Add(actions);
+            }
+
+            banner.Child = sp;
+            return banner;
+        }
+
+        private UIElement BuildAppGridTile(AppEntry entry)
+        {
+            bool isProxyOn = _vm.IsProxyBridgeInstalled && entry.IsProxyBridgeSelected;
+            bool isProxyActive = isProxyOn && _vm.Config.ProxyBridgeEnabled && _vm.IsAdmin;
+            bool colorIcon = isProxyOn || !_vm.IsProxyBridgeInstalled;
+
+            Border tile = new Border();
+            tile.Height = 78;
+            tile.Margin = new Thickness(3);
+            tile.CornerRadius = new CornerRadius(10);
+            tile.Padding = new Thickness(4, 6, 4, 4);
+            tile.Cursor = Cursors.Hand;
+            Brush baseBg = entry.IsRunning ? _palette.RunningTileBg : Brushes.Transparent;
+            tile.Background = baseBg;
+
+            string runText = entry.IsRunning ? "运行中" : "未运行";
+            string stateText = isProxyActive ? "已走代理" : (isProxyOn ? (_vm.IsAdmin ? "引擎已暂停" : "需管理员权限") : "当前直连");
+            tile.ToolTip = string.Format("{0}（{1} · {2}）\n左键启动/切换，右键管理代理", entry.Name, runText, stateText);
+
+            StackPanel stack = new StackPanel
+            {
+                Orientation = Orientation.Vertical,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+
+            Grid iconHost = new Grid { Width = 48, Height = 48 };
+            BitmapSource iconSrc = IconCache.Shared.GetIcon(entry.IconSourcePath, !colorIcon);
+            Image img = new Image();
+            img.Source = iconSrc;
+            img.Width = 44;
+            img.Height = 44;
+            img.Opacity = colorIcon ? 1.0 : 0.45;
+            RenderOptions.SetBitmapScalingMode(img, BitmapScalingMode.HighQuality);
+            iconHost.Children.Add(img);
+
+            if (isProxyOn)
+            {
+                Brush badgeColor = !isProxyActive ? _palette.SecondaryText : (entry.IsRunning ? _palette.Green : _palette.Accent);
+                Border badge = new Border
+                {
+                    Width = 16,
+                    Height = 16,
+                    CornerRadius = new CornerRadius(8),
+                    Background = badgeColor,
+                    BorderBrush = _palette.WindowBg,
+                    BorderThickness = new Thickness(1.5),
+                    HorizontalAlignment = HorizontalAlignment.Right,
+                    VerticalAlignment = VerticalAlignment.Bottom,
+                    Margin = new Thickness(0, 0, -1, -1)
+                };
+                badge.Child = UIFactory.GlobeGlyph(9, Brushes.White);
+                iconHost.Children.Add(badge);
+            }
+
+            stack.Children.Add(iconHost);
+
+            TextBlock nameTxt = new TextBlock();
+            nameTxt.Text = entry.Name;
+            nameTxt.FontFamily = UIFactory.UiFont;
+            nameTxt.FontSize = 11;
+            nameTxt.FontWeight = entry.IsRunning ? FontWeights.SemiBold : FontWeights.Normal;
+            nameTxt.Foreground = colorIcon ? _palette.PrimaryText : _palette.SecondaryText;
+            nameTxt.TextTrimming = TextTrimming.CharacterEllipsis;
+            nameTxt.HorizontalAlignment = HorizontalAlignment.Center;
+            nameTxt.Margin = new Thickness(0, 3, 0, 0);
+            stack.Children.Add(nameTxt);
+
+            tile.Child = stack;
+
+            tile.MouseEnter += delegate(object s, MouseEventArgs e) { tile.Background = _palette.HoverTileBg; };
+            tile.MouseLeave += delegate(object s, MouseEventArgs e) { tile.Background = baseBg; };
+            tile.MouseLeftButtonUp += delegate(object s, MouseButtonEventArgs e)
+            {
+                e.Handled = true;
+                _vm.ActivateOrOpenApp(entry);
+            };
+            tile.ContextMenu = BuildTileContextMenu(entry);
+            return tile;
+        }
+
+        private ContextMenu BuildTileContextMenu(AppEntry entry)
+        {
+            ContextMenu menu = new ContextMenu();
+            menu.FontFamily = UIFactory.UiFont;
+            menu.FontSize = 12;
+
+            if (_vm.IsProxyBridgeInstalled)
+            {
+                MenuItem togglePb = new MenuItem { Header = entry.IsProxyBridgeSelected ? "暂停代理" : "开启代理" };
+                togglePb.Click += delegate(object s, RoutedEventArgs e) { _vm.SetProxyBridgeSelected(!entry.IsProxyBridgeSelected, entry); };
+                menu.Items.Add(togglePb);
+            }
+
+            if (!_vm.IsProxyBridgeInstalled || !_vm.Config.ProxyBridgeEnabled || !_vm.IsAdmin)
+            {
+                MenuItem envLaunch = new MenuItem { Header = "环境变量代理启动" };
+                envLaunch.Click += delegate(object s, RoutedEventArgs e) { _vm.RequestProxyLaunch(entry, entry.IsRunning); };
+                menu.Items.Add(envLaunch);
+            }
+
+            menu.Items.Add(new Separator());
+
+            if (entry.IsRunning)
+            {
+                MenuItem restart = new MenuItem { Header = "重启应用" };
+                restart.Click += delegate(object s, RoutedEventArgs e) { _vm.OpenOrRestartApp(entry); };
+                menu.Items.Add(restart);
+
+                MenuItem quit = new MenuItem { Header = "退出应用" };
+                quit.Click += delegate(object s, RoutedEventArgs e) { _vm.QuitOnly(entry); };
+                menu.Items.Add(quit);
+            }
+            else
+            {
+                MenuItem open = new MenuItem { Header = "打开应用" };
+                open.Click += delegate(object s, RoutedEventArgs e) { _vm.ActivateOrOpenApp(entry); };
+                menu.Items.Add(open);
+            }
+
+            MenuItem reveal = new MenuItem { Header = "打开所在文件夹" };
+            reveal.Click += delegate(object s, RoutedEventArgs e) { _vm.RevealInExplorer(entry); };
+            menu.Items.Add(reveal);
+
+            MenuItem detail = new MenuItem { Header = "配置规则..." };
+            detail.Click += delegate(object s, RoutedEventArgs e) { _vm.NavigateTo(ActiveScreen.AppDetail(entry.Path)); };
+            menu.Items.Add(detail);
+
+            menu.Items.Add(new Separator());
+
+            MenuItem remove = new MenuItem { Header = "移出列表", Foreground = _palette.Red };
+            remove.Click += delegate(object s, RoutedEventArgs e) { _vm.RemoveManagedApp(entry); };
+            menu.Items.Add(remove);
+
+            return menu;
+        }
+
+        private UIElement BuildAddAppGridTile()
+        {
+            Border tile = new Border();
+            tile.Height = 78;
+            tile.Margin = new Thickness(3);
+            tile.CornerRadius = new CornerRadius(10);
+            tile.Padding = new Thickness(4, 6, 4, 4);
+            tile.Cursor = Cursors.Hand;
+            tile.Background = Brushes.Transparent;
+            tile.ToolTip = "添加需要走代理的应用";
+
+            StackPanel stack = new StackPanel
+            {
+                Orientation = Orientation.Vertical,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+
+            Grid box = new Grid { Width = 48, Height = 48 };
+            Rectangle dashed = new Rectangle
+            {
+                Width = 42,
+                Height = 42,
+                RadiusX = 11,
+                RadiusY = 11,
+                Stroke = _palette.SecondaryText,
+                StrokeThickness = 1.2,
+                StrokeDashArray = new DoubleCollection(new double[] { 3.5, 2.5 }),
+                Opacity = 0.45,
+                Fill = _palette.SubtleBg
+            };
+            box.Children.Add(dashed);
+            box.Children.Add(UIFactory.PlusGlyph(17, _palette.SecondaryText));
+            stack.Children.Add(box);
+
+            TextBlock lbl = new TextBlock
+            {
+                Text = "添加",
+                FontFamily = UIFactory.UiFont,
+                FontSize = 11,
+                Foreground = _palette.SecondaryText,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                Margin = new Thickness(0, 3, 0, 0)
+            };
+            stack.Children.Add(lbl);
+            tile.Child = stack;
+
+            tile.MouseEnter += delegate(object s, MouseEventArgs e)
+            {
+                tile.Background = _palette.SubtleBg;
+                dashed.Opacity = 0.75;
+            };
+            tile.MouseLeave += delegate(object s, MouseEventArgs e)
+            {
+                tile.Background = Brushes.Transparent;
+                dashed.Opacity = 0.45;
+            };
+            tile.MouseLeftButtonUp += delegate(object s, MouseButtonEventArgs e)
+            {
+                e.Handled = true;
+                _vm.NavigateTo(ActiveScreen.AddApps());
+            };
+            return tile;
+        }
+
+        private Border BuildToastPill(ToastMessage toast)
+        {
+            bool isErr = (toast.Kind == ToastKind.Error);
+            Border pill = new Border
+            {
+                CornerRadius = new CornerRadius(12),
+                Padding = new Thickness(12, 5, 12, 5),
+                Background = isErr ? _palette.Red : _palette.ToastBg,
+                BorderBrush = isErr ? Brushes.Transparent : _palette.BorderBrush,
+                BorderThickness = new Thickness(1),
+                Effect = new DropShadowEffect
+                {
+                    Color = Colors.Black,
+                    Opacity = 0.18,
+                    BlurRadius = 8,
+                    ShadowDepth = 1
+                }
+            };
+            pill.Child = new TextBlock
+            {
+                Text = toast.Text,
+                FontFamily = UIFactory.UiFont,
+                FontSize = 11,
+                Foreground = isErr ? Brushes.White : _palette.PrimaryText,
+                TextTrimming = TextTrimming.CharacterEllipsis,
+                MaxWidth = 290
+            };
+            return pill;
+        }
+    }
+
+    // ── Screen 2: Add Apps View ──────────────────────────────────────────────
+
+    internal sealed class AddAppsScreenView : DockPanel
+    {
+        private readonly AppViewModel _vm;
+        private readonly ThemePalette _palette;
+        private readonly TextBox _searchBox;
+        private readonly Border _clearBtn;
+        private readonly Border _listHost;
+
+        public AddAppsScreenView(AppViewModel vm, ThemePalette pal)
+        {
+            _vm = vm;
+            _palette = pal;
+            LastChildFill = true;
+
+            // Header
+            Grid header = new Grid { Margin = new Thickness(12, 10, 12, 9) };
+            header.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            header.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            header.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            Border back = UIFactory.CreateBackButton("返回", pal, delegate() { _vm.NavigateTo(ActiveScreen.Apps()); });
+            Grid.SetColumn(back, 0);
+            header.Children.Add(back);
+
+            TextBlock title = new TextBlock
+            {
+                Text = "添加应用",
+                FontFamily = UIFactory.UiFont,
+                FontSize = 13.5,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = pal.PrimaryText,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            Grid.SetColumn(title, 1);
+            header.Children.Add(title);
+
+            Border browse = UIFactory.CreateTextButton("浏览...", pal, delegate() { _vm.PickCustomApp(); }, 12, false, false, false, "从任意文件夹选择 .exe 或 .lnk");
+            Grid.SetColumn(browse, 2);
+            header.Children.Add(browse);
+
+            DockPanel.SetDock(header, Dock.Top);
+            Children.Add(header);
+
+            Border d1 = UIFactory.Divider(pal);
+            DockPanel.SetDock(d1, Dock.Top);
+            Children.Add(d1);
+
+            // Search Bar
+            Border searchWrap = new Border
+            {
+                CornerRadius = new CornerRadius(7),
+                Background = pal.InputBg,
+                BorderBrush = pal.BorderBrush,
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(8, 5, 8, 5),
+                Margin = new Thickness(12, 8, 12, 8)
+            };
+            DockPanel searchRow = new DockPanel { LastChildFill = true };
+
+            UIElement mag = UIFactory.SearchGlyph(12, pal.SecondaryText);
+            FrameworkElement magFe = mag as FrameworkElement;
+            if (magFe != null)
+            {
+                magFe.Margin = new Thickness(0, 0, 6, 0);
+                magFe.VerticalAlignment = VerticalAlignment.Center;
+            }
+            DockPanel.SetDock(mag, Dock.Left);
+            searchRow.Children.Add(mag);
+
+            _clearBtn = UIFactory.CreateTextButton("×", pal, delegate() { _searchBox.Text = ""; _searchBox.Focus(); }, 13, false, false, false, null);
+            _clearBtn.Padding = new Thickness(4, 0, 4, 0);
+            _clearBtn.Visibility = Visibility.Collapsed;
+            DockPanel.SetDock(_clearBtn, Dock.Right);
+            searchRow.Children.Add(_clearBtn);
+
+            Grid tbGrid = new Grid();
+            TextBlock ph = new TextBlock
+            {
+                Text = "搜索本机应用，点击图标即添加...",
+                FontFamily = UIFactory.UiFont,
+                FontSize = 12,
+                Foreground = pal.SecondaryText,
+                Opacity = 0.65,
+                IsHitTestVisible = false,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            _searchBox = new TextBox
+            {
+                FontFamily = UIFactory.UiFont,
+                FontSize = 12,
+                Foreground = pal.PrimaryText,
+                CaretBrush = pal.PrimaryText,
+                Background = Brushes.Transparent,
+                BorderThickness = new Thickness(0),
+                VerticalContentAlignment = VerticalAlignment.Center,
+                Padding = new Thickness(0)
+            };
+            _searchBox.TextChanged += delegate(object s, TextChangedEventArgs e)
+            {
+                bool empty = string.IsNullOrEmpty(_searchBox.Text);
+                ph.Visibility = empty ? Visibility.Visible : Visibility.Collapsed;
+                _clearBtn.Visibility = empty ? Visibility.Collapsed : Visibility.Visible;
+                RefreshCandidates();
+            };
+            tbGrid.Children.Add(ph);
+            tbGrid.Children.Add(_searchBox);
+            searchRow.Children.Add(tbGrid);
+            searchWrap.Child = searchRow;
+
+            DockPanel.SetDock(searchWrap, Dock.Top);
+            Children.Add(searchWrap);
+
+            Border d2 = UIFactory.Divider(pal);
+            DockPanel.SetDock(d2, Dock.Top);
+            Children.Add(d2);
+
+            _listHost = new Border();
+            Children.Add(_listHost);
+
+            RefreshCandidates();
+        }
+
+        public void RefreshCandidates()
+        {
+            List<AppEntry> candidates = _vm.GetAllUnmanagedApps(_searchBox.Text);
+            if (candidates.Count == 0)
+            {
+                _listHost.Child = new TextBlock
+                {
+                    Text = "未找到可添加的应用，可点右上角「浏览...」手动选择 .exe",
+                    FontFamily = UIFactory.UiFont,
+                    FontSize = 12,
+                    Foreground = _palette.SecondaryText,
+                    TextWrapping = TextWrapping.Wrap,
+                    TextAlignment = TextAlignment.Center,
+                    HorizontalAlignment = HorizontalAlignment.Center,
+                    VerticalAlignment = VerticalAlignment.Center,
+                    Margin = new Thickness(24)
+                };
+                return;
+            }
+
+            UniformGrid grid = new UniformGrid
+            {
+                Columns = 4,
+                Margin = new Thickness(10),
+                VerticalAlignment = VerticalAlignment.Top
+            };
+
+            for (int i = 0; i < candidates.Count; i++)
+            {
+                AppEntry entry = candidates[i];
+                grid.Children.Add(BuildCandidateTile(entry));
+            }
+            _listHost.Child = UIFactory.CreateScrollViewer(grid);
+        }
+
+        private UIElement BuildCandidateTile(AppEntry entry)
+        {
+            Border tile = new Border
+            {
+                Height = 74,
+                Margin = new Thickness(3),
+                CornerRadius = new CornerRadius(9),
+                Padding = new Thickness(4, 6, 4, 4),
+                Cursor = Cursors.Hand,
+                Background = Brushes.Transparent,
+                ToolTip = string.Format("点击添加「{0}」\n{1}", entry.Name, entry.Path)
+            };
+
+            StackPanel sp = new StackPanel
+            {
+                Orientation = Orientation.Vertical,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+
+            Grid iconHost = new Grid { Width = 46, Height = 46 };
+            Image img = new Image
+            {
+                Source = IconCache.Shared.GetIcon(entry.IconSourcePath, false),
+                Width = 40,
+                Height = 40
+            };
+            RenderOptions.SetBitmapScalingMode(img, BitmapScalingMode.HighQuality);
+            iconHost.Children.Add(img);
+
+            Border plusBadge = new Border
+            {
+                Width = 16,
+                Height = 16,
+                CornerRadius = new CornerRadius(8),
+                Background = _palette.Accent,
+                BorderBrush = _palette.WindowBg,
+                BorderThickness = new Thickness(1.5),
+                HorizontalAlignment = HorizontalAlignment.Right,
+                VerticalAlignment = VerticalAlignment.Top,
+                Visibility = Visibility.Collapsed
+            };
+            plusBadge.Child = UIFactory.PlusGlyph(9, _palette.AccentForeground);
+            iconHost.Children.Add(plusBadge);
+
+            sp.Children.Add(iconHost);
+            sp.Children.Add(new TextBlock
+            {
+                Text = entry.Name,
+                FontFamily = UIFactory.UiFont,
+                FontSize = 10.5,
+                Foreground = _palette.PrimaryText,
+                TextTrimming = TextTrimming.CharacterEllipsis,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                Margin = new Thickness(0, 3, 0, 0)
+            });
+
+            tile.Child = sp;
+
+            tile.MouseEnter += delegate(object s, MouseEventArgs e)
+            {
+                tile.Background = _palette.HoverTileBg;
+                plusBadge.Visibility = Visibility.Visible;
+            };
+            tile.MouseLeave += delegate(object s, MouseEventArgs e)
+            {
+                tile.Background = Brushes.Transparent;
+                plusBadge.Visibility = Visibility.Collapsed;
+            };
+            tile.MouseLeftButtonUp += delegate(object s, MouseButtonEventArgs e)
+            {
+                e.Handled = true;
+                _vm.AddManagedApp(entry, true);
+            };
+            return tile;
+        }
+    }
+
+    // ── Screen 3: Global Settings View ───────────────────────────────────────
+
+    internal sealed class GlobalSettingsScreenView : DockPanel
+    {
+        private readonly AppViewModel _vm;
+        private readonly ThemePalette _palette;
+        private readonly TextBox _proxyBox;
+        private readonly Border _loginBox;
+        private readonly Path _loginCheckGlyph;
+        private readonly TextBlock _loginHintText;
+        private ProxyBridgeProxyType _pbProxyType;
+        private bool _pbEnableDNS;
+
+        public GlobalSettingsScreenView(AppViewModel vm, ThemePalette pal)
+        {
+            _vm = vm;
+            _palette = pal;
+            _pbProxyType = vm.Config.ProxyBridgeProxyType;
+            _pbEnableDNS = vm.Config.ProxyBridgeEnableDNS;
+            LastChildFill = true;
+
+            // Header
+            Grid header = new Grid { Margin = new Thickness(12, 10, 12, 9) };
+            header.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            header.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            header.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            Border back = UIFactory.CreateBackButton("返回", pal, SaveAndClose);
+            Grid.SetColumn(back, 0);
+            header.Children.Add(back);
+
+            TextBlock title = new TextBlock
+            {
+                Text = "设置",
+                FontFamily = UIFactory.UiFont,
+                FontSize = 13.5,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = pal.PrimaryText,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            Grid.SetColumn(title, 1);
+            header.Children.Add(title);
+
+            // Right spacer to keep title centered (all settings auto-save immediately / on Back)
+            FrameworkElement rightSpacer = new Border { Width = 46 };
+            Grid.SetColumn(rightSpacer, 2);
+            header.Children.Add(rightSpacer);
+
+            DockPanel.SetDock(header, Dock.Top);
+            Children.Add(header);
+
+            Border d1 = UIFactory.Divider(pal);
+            DockPanel.SetDock(d1, Dock.Top);
+            Children.Add(d1);
+
+            StackPanel body = new StackPanel { Orientation = Orientation.Vertical, Margin = new Thickness(14) };
+
+            // Proxy Address
+            body.Children.Add(new TextBlock
+            {
+                Text = "代理地址",
+                FontFamily = UIFactory.UiFont,
+                FontSize = 12,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = pal.PrimaryText,
+                Margin = new Thickness(0, 0, 0, 6)
+            });
+
+            Border proxyInput = UIFactory.CreateRoundedTextBox(vm.Config.ProxyURL, "http://127.0.0.1:7897", pal, true, out _proxyBox);
+            _proxyBox.KeyDown += delegate(object s, KeyEventArgs e)
+            {
+                if (e.Key == Key.Enter)
+                {
+                    e.Handled = true;
+                    SaveAndClose();
+                }
+            };
+            body.Children.Add(proxyInput);
+
+            StackPanel presets = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 6, 0, 14) };
+            Border p1 = UIFactory.CreateTextButton("Clash Verge :7897", pal, delegate()
+            {
+                _proxyBox.Text = "http://127.0.0.1:7897";
+                SaveOnly();
+            }, 10.5, false, false, true, null);
+            p1.Margin = new Thickness(0, 0, 6, 0);
+            presets.Children.Add(p1);
+            Border p2 = UIFactory.CreateTextButton("Clash :7890", pal, delegate()
+            {
+                _proxyBox.Text = "http://127.0.0.1:7890";
+                SaveOnly();
+            }, 10.5, false, false, true, null);
+            presets.Children.Add(p2);
+            body.Children.Add(presets);
+
+            // ProxyBridge Section
+            if (vm.IsProxyBridgeInstalled)
+            {
+                // Current privilege pill so user always knows Admin vs Standard mode clearly
+                DockPanel permRow = new DockPanel { Margin = new Thickness(0, 0, 0, 10) };
+                Border permBadge = new Border
+                {
+                    CornerRadius = new CornerRadius(10),
+                    Padding = new Thickness(8, 2, 8, 2),
+                    Background = vm.IsAdmin ? new SolidColorBrush(Color.FromArgb(0x28, 0x22, 0xC5, 0x5E)) : pal.WarnBannerBg,
+                    VerticalAlignment = VerticalAlignment.Center
+                };
+                permBadge.Child = new TextBlock
+                {
+                    Text = vm.IsAdmin ? "管理员模式" : "普通权限",
+                    FontFamily = UIFactory.UiFont,
+                    FontSize = 10.5,
+                    FontWeight = FontWeights.SemiBold,
+                    Foreground = vm.IsAdmin ? pal.Green : pal.Orange
+                };
+                DockPanel.SetDock(permBadge, Dock.Right);
+                permRow.Children.Add(permBadge);
+                permRow.Children.Add(new TextBlock
+                {
+                    Text = "运行权限",
+                    FontFamily = UIFactory.UiFont,
+                    FontSize = 12,
+                    FontWeight = FontWeights.Medium,
+                    Foreground = pal.PrimaryText,
+                    VerticalAlignment = VerticalAlignment.Center
+                });
+                body.Children.Add(permRow);
+
+                DockPanel protoRow = new DockPanel { Margin = new Thickness(0, 0, 0, 10) };
+                Border seg = UIFactory.CreateSegmentedControl(
+                    new string[] { "SOCKS5", "HTTP" },
+                    _pbProxyType == ProxyBridgeProxyType.Http ? 1 : 0,
+                    pal,
+                    delegate(int idx)
+                    {
+                        _pbProxyType = (idx == 1) ? ProxyBridgeProxyType.Http : ProxyBridgeProxyType.Socks5;
+                        SaveOnly();
+                    });
+                seg.Width = 140;
+                DockPanel.SetDock(seg, Dock.Right);
+                protoRow.Children.Add(seg);
+                protoRow.Children.Add(new TextBlock
+                {
+                    Text = "转发协议",
+                    FontFamily = UIFactory.UiFont,
+                    FontSize = 12,
+                    FontWeight = FontWeights.Medium,
+                    Foreground = pal.PrimaryText,
+                    VerticalAlignment = VerticalAlignment.Center
+                });
+                body.Children.Add(protoRow);
+
+                StackPanel dnsCheck = UIFactory.CreateStyledCheckbox(
+                    "远程 DNS 解析（遇公司 VPN 冲突可关）",
+                    _pbEnableDNS,
+                    pal,
+                    delegate(bool v)
+                    {
+                        _pbEnableDNS = v;
+                        SaveOnly();
+                    });
+                dnsCheck.Margin = new Thickness(0, 0, 0, 12);
+                body.Children.Add(dnsCheck);
+            }
+            else
+            {
+                Border pbCard = new Border
+                {
+                    CornerRadius = new CornerRadius(8),
+                    Background = pal.SubtleBg,
+                    BorderBrush = pal.BorderBrush,
+                    BorderThickness = new Thickness(1),
+                    Padding = new Thickness(10),
+                    Margin = new Thickness(0, 0, 0, 14)
+                };
+                StackPanel pbStack = new StackPanel();
+                pbStack.Children.Add(new TextBlock
+                {
+                    Text = "未检测到 ProxyBridge（当前使用环境变量模式）",
+                    FontFamily = UIFactory.UiFont,
+                    FontSize = 11.5,
+                    FontWeight = FontWeights.SemiBold,
+                    Foreground = pal.PrimaryText,
+                    Margin = new Thickness(0, 0, 0, 4)
+                });
+                pbStack.Children.Add(new TextBlock
+                {
+                    Text = "安装 Windows 版 ProxyBridge 后可按进程透明接管任意桌面软件流量，免开 Clash TUN。",
+                    FontFamily = UIFactory.UiFont,
+                    FontSize = 11,
+                    Foreground = pal.SecondaryText,
+                    TextWrapping = TextWrapping.Wrap,
+                    Margin = new Thickness(0, 0, 0, 8)
+                });
+                StackPanel pbActions = new StackPanel { Orientation = Orientation.Horizontal };
+                Border dl = UIFactory.CreateTextButton("下载 ProxyBridge", pal, delegate() { _vm.OpenProxyBridgeDownloadPage(); }, 11, true, false, false, null);
+                dl.Margin = new Thickness(0, 0, 6, 0);
+                pbActions.Children.Add(dl);
+                Border pick = UIFactory.CreateTextButton("指定路径...", pal, delegate() { _vm.PickProxyBridgeDir(); }, 11, false, false, true, null);
+                pick.Margin = new Thickness(0, 0, 6, 0);
+                pbActions.Children.Add(pick);
+                Border recheck = UIFactory.CreateTextButton("重新检测", pal, delegate() { _vm.RecheckProxyBridgeInstallation(); }, 11, false, false, true, null);
+                pbActions.Children.Add(recheck);
+                pbStack.Children.Add(pbActions);
+                pbCard.Child = pbStack;
+                body.Children.Add(pbCard);
+            }
+
+            // Launch at Login (with explicit Admin/UAC explanation)
+            StackPanel loginSection = new StackPanel { Orientation = Orientation.Vertical, Margin = new Thickness(0, 0, 0, 12) };
+            StackPanel loginRow = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                Cursor = Cursors.Hand,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            _loginBox = new Border
+            {
+                Width = 16,
+                Height = 16,
+                CornerRadius = new CornerRadius(4),
+                Margin = new Thickness(0, 0, 8, 0),
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            _loginCheckGlyph = new Path
+            {
+                Data = Geometry.Parse("M3,8 L6.5,11.5 L13,4.5"),
+                Stroke = pal.AccentForeground,
+                StrokeThickness = 2,
+                StrokeStartLineCap = PenLineCap.Round,
+                StrokeEndLineCap = PenLineCap.Round,
+                StrokeLineJoin = PenLineJoin.Round
+            };
+            _loginBox.Child = _loginCheckGlyph;
+            loginRow.Children.Add(_loginBox);
+            loginRow.Children.Add(new TextBlock
+            {
+                Text = "开机自动启动",
+                FontFamily = UIFactory.UiFont,
+                FontSize = 12,
+                Foreground = pal.PrimaryText,
+                VerticalAlignment = VerticalAlignment.Center
+            });
+            loginRow.MouseLeftButtonUp += delegate(object s, MouseButtonEventArgs e)
+            {
+                e.Handled = true;
+                _vm.UpdateLaunchAtLogin(!_vm.LaunchAtLogin);
+            };
+            loginSection.Children.Add(loginRow);
+
+            _loginHintText = new TextBlock
+            {
+                FontFamily = UIFactory.UiFont,
+                FontSize = 10.5,
+                TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(24, 3, 0, 0)
+            };
+            loginSection.Children.Add(_loginHintText);
+            RefreshLaunchAtLoginUi();
+            body.Children.Add(loginSection);
+
+            if (vm.IsProxyBridgeInstalled)
+            {
+                Border div = UIFactory.Divider(pal);
+                div.Margin = new Thickness(0, 2, 0, 10);
+                body.Children.Add(div);
+
+                StackPanel tools = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 0, 0, 8) };
+                Border logsBtn = UIFactory.CreateTextButton("查看连接日志", pal, delegate()
+                {
+                    SaveOnly();
+                    _vm.NavigateTo(ActiveScreen.Logs());
+                }, 11.5, false, false, true, null);
+                logsBtn.Margin = new Thickness(0, 0, 8, 0);
+                tools.Children.Add(logsBtn);
+
+                Border expBtn = UIFactory.CreateTextButton("导出 .pbprofile", pal, delegate()
+                {
+                    SaveOnly();
+                    _vm.ExportPBProfile();
+                }, 11.5, false, false, true, null);
+                tools.Children.Add(expBtn);
+                body.Children.Add(tools);
+
+                if (!vm.IsAdmin)
+                {
+                    Border adminBtn = UIFactory.CreateTextButton("以管理员权限重启", pal, delegate() { _vm.TriggerRestartAsAdmin(); }, 11.5, true, false, false, null);
+                    adminBtn.HorizontalAlignment = HorizontalAlignment.Left;
+                    adminBtn.Margin = new Thickness(0, 2, 0, 4);
+                    body.Children.Add(adminBtn);
+                }
+            }
+
+            Border div2 = UIFactory.Divider(pal);
+            div2.Margin = new Thickness(0, 6, 0, 10);
+            body.Children.Add(div2);
+
+            Border quitBtn = UIFactory.CreateTextButton("退出 ProxyLauncher", pal, delegate() { _vm.TriggerQuit(); }, 11.5, false, true, false, null);
+            quitBtn.HorizontalAlignment = HorizontalAlignment.Center;
+            body.Children.Add(quitBtn);
+
+            Children.Add(UIFactory.CreateScrollViewer(body));
+        }
+
+        public void RefreshLaunchAtLoginUi()
+        {
+            bool on = _vm.LaunchAtLogin;
+            _loginBox.Background = on ? _palette.Accent : _palette.InputBg;
+            _loginBox.BorderBrush = on ? _palette.Accent : _palette.BorderBrush;
+            _loginBox.BorderThickness = new Thickness(1);
+            _loginCheckGlyph.Visibility = on ? Visibility.Visible : Visibility.Collapsed;
+
+            if (_vm.IsProxyBridgeInstalled)
+            {
+                if (on && _vm.IsLaunchAtLoginElevatedTask)
+                {
+                    _loginHintText.Text = "已配置管理员计划任务：开机静默进托盘，无需手动点 UAC";
+                    _loginHintText.Foreground = _palette.Green;
+                }
+                else if (on)
+                {
+                    _loginHintText.Text = "当前为普通权限自启，开机仍会弹 UAC（提权重启后将自动升级）";
+                    _loginHintText.Foreground = _palette.Orange;
+                }
+                else if (_vm.IsAdmin)
+                {
+                    _loginHintText.Text = "勾选后将注册管理员计划任务，下次开机静默运行、不再弹 UAC";
+                    _loginHintText.Foreground = _palette.SecondaryText;
+                }
+                else
+                {
+                    _loginHintText.Text = "勾选时将自动弹出 UAC，授权后注册开机免 UAC 的管理员任务";
+                    _loginHintText.Foreground = _palette.SecondaryText;
+                }
+            }
+            else
+            {
+                _loginHintText.Text = "开机静默启动并驻留系统托盘";
+                _loginHintText.Foreground = _palette.SecondaryText;
+            }
+        }
+
+        private void SaveOnly()
+        {
+            _vm.UpdateGlobalSettings(_proxyBox.Text, _pbProxyType, _pbEnableDNS);
+        }
+
+        private void SaveAndClose()
+        {
+            string prevURL = _vm.Config.ProxyURL;
+            SaveOnly();
+            _vm.NavigateTo(ActiveScreen.Apps());
+            if (!string.Equals(prevURL, _vm.Config.ProxyURL, StringComparison.OrdinalIgnoreCase))
+            {
+                _vm.ShowToast(ToastKind.Success, "代理地址已更新");
+            }
+            System.Threading.Tasks.Task.Run(async delegate() { await _vm.CheckProxyAsync(); });
+        }
+    }
+
+    // ── Screen 4: Real-Time Logs View ────────────────────────────────────────
+
+    internal sealed class LogsScreenView : DockPanel
+    {
+        private readonly AppViewModel _vm;
+        private readonly ThemePalette _palette;
+        private readonly TextBlock _countText;
+        private readonly Border _listHost;
+        private bool _onlyProxied = true;
+
+        public LogsScreenView(AppViewModel vm, ThemePalette pal)
+        {
+            _vm = vm;
+            _palette = pal;
+            LastChildFill = true;
+
+            Grid header = new Grid { Margin = new Thickness(12, 10, 12, 9) };
+            header.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            header.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            header.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            Border back = UIFactory.CreateBackButton("设置", pal, delegate() { _vm.NavigateTo(ActiveScreen.Settings()); });
+            Grid.SetColumn(back, 0);
+            header.Children.Add(back);
+
+            TextBlock title = new TextBlock
+            {
+                Text = "连接日志",
+                FontFamily = UIFactory.UiFont,
+                FontSize = 13.5,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = pal.PrimaryText,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            Grid.SetColumn(title, 1);
+            header.Children.Add(title);
+
+            Border clearBtn = UIFactory.CreateTextButton("清空", pal, delegate() { _vm.ClearPBLogs(); }, 11.5, false, false, false, null);
+            Grid.SetColumn(clearBtn, 2);
+            header.Children.Add(clearBtn);
+
+            DockPanel.SetDock(header, Dock.Top);
+            Children.Add(header);
+
+            Border d1 = UIFactory.Divider(pal);
+            DockPanel.SetDock(d1, Dock.Top);
+            Children.Add(d1);
+
+            DockPanel sub = new DockPanel { Margin = new Thickness(14, 6, 14, 6) };
+            _countText = new TextBlock
+            {
+                FontFamily = UIFactory.UiFont,
+                FontSize = 10.5,
+                Foreground = pal.SecondaryText,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            DockPanel.SetDock(_countText, Dock.Right);
+            sub.Children.Add(_countText);
+
+            StackPanel onlyCheck = UIFactory.CreateStyledCheckbox("仅看代理", _onlyProxied, pal, delegate(bool v)
+            {
+                _onlyProxied = v;
+                RefreshLogs();
+            });
+            sub.Children.Add(onlyCheck);
+
+            DockPanel.SetDock(sub, Dock.Top);
+            Children.Add(sub);
+
+            Border d2 = UIFactory.Divider(pal);
+            DockPanel.SetDock(d2, Dock.Top);
+            Children.Add(d2);
+
+            _listHost = new Border();
+            Children.Add(_listHost);
+
+            RefreshLogs();
+        }
+
+        public void RefreshLogs()
+        {
+            List<ProxyBridgeLogLine> filtered = new List<ProxyBridgeLogLine>();
+            for (int i = _vm.PbLogs.Count - 1; i >= 0; i--)
+            {
+                ProxyBridgeLogLine item = _vm.PbLogs[i];
+                if (_onlyProxied && item.Text.IndexOf("via direct", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    continue;
+                }
+                filtered.Add(item);
+            }
+
+            _countText.Text = string.Format("最新在顶 · {0} 条", filtered.Count);
+
+            if (filtered.Count == 0)
+            {
+                _listHost.Child = new TextBlock
+                {
+                    Text = "暂无代理连接记录",
+                    FontFamily = UIFactory.UiFont,
+                    FontSize = 12,
+                    Foreground = _palette.SecondaryText,
+                    HorizontalAlignment = HorizontalAlignment.Center,
+                    VerticalAlignment = VerticalAlignment.Center
+                };
+                return;
+            }
+
+            StackPanel stack = new StackPanel { Orientation = Orientation.Vertical, Margin = new Thickness(12, 8, 12, 8) };
+            int limit = Math.Min(filtered.Count, 200);
+            for (int i = 0; i < limit; i++)
+            {
+                ProxyBridgeLogLine item = filtered[i];
+                StackPanel row = new StackPanel { Margin = new Thickness(0, 2, 0, 3) };
+                row.Children.Add(new TextBlock
+                {
+                    Text = item.Timestamp,
+                    FontFamily = UIFactory.MonoFont,
+                    FontSize = 9.5,
+                    Foreground = _palette.SecondaryText
+                });
+
+                TextBox lineText = new TextBox
+                {
+                    Text = CleanText(item.Text),
+                    FontFamily = UIFactory.MonoFont,
+                    FontSize = 10.5,
+                    Foreground = LineColor(item),
+                    Background = Brushes.Transparent,
+                    BorderThickness = new Thickness(0),
+                    IsReadOnly = true,
+                    TextWrapping = TextWrapping.Wrap,
+                    Padding = new Thickness(0)
+                };
+                row.Children.Add(lineText);
+                stack.Children.Add(row);
+
+                Border div = UIFactory.Divider(_palette);
+                div.Opacity = 0.5;
+                div.Margin = new Thickness(0, 2, 0, 2);
+                stack.Children.Add(div);
+            }
+
+            _listHost.Child = UIFactory.CreateScrollViewer(stack);
+        }
+
+        private static string CleanText(string raw)
+        {
+            if (string.IsNullOrEmpty(raw)) return "";
+            if (raw.StartsWith("[CONN] ")) return raw.Substring(7);
+            if (raw.StartsWith("[LOG]  ")) return raw.Substring(7);
+            if (raw.StartsWith("[LOG] ")) return raw.Substring(6);
+            return raw;
+        }
+
+        private Brush LineColor(ProxyBridgeLogLine item)
+        {
+            if (item.IsError) return _palette.Red;
+            if (item.Text.IndexOf("via direct", StringComparison.OrdinalIgnoreCase) >= 0) return _palette.SecondaryText;
+            if (item.Text.IndexOf(" via ", StringComparison.OrdinalIgnoreCase) >= 0) return _palette.Green;
+            return _palette.PrimaryText;
+        }
+    }
+
+    // ── Screen 5: Per-App Detail View ────────────────────────────────────────
+
+    internal sealed class AppDetailScreenView : DockPanel
+    {
+        private readonly AppViewModel _vm;
+        private readonly AppEntry _entry;
+        private readonly PerAppConfig _perApp;
+        private readonly TextBox _extraPatternsBox;
+        private readonly TextBox _customProxyBox;
+        private readonly TextBox _previewBox;
+
+        public AppDetailScreenView(AppViewModel vm, AppEntry entry, ThemePalette pal)
+        {
+            _vm = vm;
+            _entry = entry;
+            _perApp = vm.GetPerAppConfig(entry.Path);
+            LastChildFill = true;
+
+            Grid header = new Grid { Margin = new Thickness(12, 10, 12, 9) };
+            header.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            header.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            header.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            Border back = UIFactory.CreateBackButton("返回", pal, delegate()
+            {
+                Save();
+                _vm.NavigateTo(ActiveScreen.Apps());
+            });
+            Grid.SetColumn(back, 0);
+            header.Children.Add(back);
+
+            TextBlock title = new TextBlock
+            {
+                Text = entry.Name,
+                FontFamily = UIFactory.UiFont,
+                FontSize = 13.5,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = pal.PrimaryText,
+                TextTrimming = TextTrimming.CharacterEllipsis,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(6, 0, 6, 0)
+            };
+            Grid.SetColumn(title, 1);
+            header.Children.Add(title);
+
+            FrameworkElement rightSpacer = new Border { Width = 46 };
+            Grid.SetColumn(rightSpacer, 2);
+            header.Children.Add(rightSpacer);
+
+            DockPanel.SetDock(header, Dock.Top);
+            Children.Add(header);
+
+            Border d1 = UIFactory.Divider(pal);
+            DockPanel.SetDock(d1, Dock.Top);
+            Children.Add(d1);
+
+            StackPanel body = new StackPanel { Orientation = Orientation.Vertical, Margin = new Thickness(14) };
+
+            if (vm.IsProxyBridgeInstalled)
+            {
+                body.Children.Add(new TextBlock
+                {
+                    Text = "协议",
+                    FontFamily = UIFactory.UiFont,
+                    FontSize = 11.5,
+                    FontWeight = FontWeights.SemiBold,
+                    Foreground = pal.PrimaryText,
+                    Margin = new Thickness(0, 0, 0, 5)
+                });
+
+                int protoIdx = _perApp.PbProtocol == ProxyBridgeProtocol.Udp ? 1 : (_perApp.PbProtocol == ProxyBridgeProtocol.Both ? 2 : 0);
+                Border seg = UIFactory.CreateSegmentedControl(
+                    new string[] { "仅 TCP（推荐）", "仅 UDP", "TCP + UDP" },
+                    protoIdx,
+                    pal,
+                    delegate(int idx)
+                    {
+                        _perApp.PbProtocol = idx == 1 ? ProxyBridgeProtocol.Udp : (idx == 2 ? ProxyBridgeProtocol.Both : ProxyBridgeProtocol.Tcp);
+                    });
+                seg.Margin = new Thickness(0, 0, 0, 12);
+                body.Children.Add(seg);
+
+                body.Children.Add(new TextBlock
+                {
+                    Text = "补充进程名（可选，分号分隔）",
+                    FontFamily = UIFactory.UiFont,
+                    FontSize = 11.5,
+                    FontWeight = FontWeights.SemiBold,
+                    Foreground = pal.PrimaryText,
+                    Margin = new Thickness(0, 0, 0, 5)
+                });
+
+                Border extraBox = UIFactory.CreateRoundedTextBox(_perApp.PbExtraPatterns, "例如：helper.exe; worker.exe", pal, true, out _extraPatternsBox);
+                extraBox.Margin = new Thickness(0, 0, 0, 10);
+                body.Children.Add(extraBox);
+
+                body.Children.Add(new TextBlock
+                {
+                    Text = "当前匹配规则",
+                    FontFamily = UIFactory.UiFont,
+                    FontSize = 10.5,
+                    Foreground = pal.SecondaryText,
+                    Margin = new Thickness(0, 0, 0, 4)
+                });
+
+                Border previewWrap = new Border
+                {
+                    CornerRadius = new CornerRadius(6),
+                    Background = pal.SubtleBg,
+                    Padding = new Thickness(7, 5, 7, 5),
+                    Margin = new Thickness(0, 0, 0, 12)
+                };
+                _previewBox = new TextBox
+                {
+                    Text = ProxyBridgeController.AutoProcessPatterns(entry, _perApp.PbExtraPatterns),
+                    FontFamily = UIFactory.MonoFont,
+                    FontSize = 10.5,
+                    Foreground = pal.SecondaryText,
+                    Background = Brushes.Transparent,
+                    BorderThickness = new Thickness(0),
+                    IsReadOnly = true,
+                    TextWrapping = TextWrapping.Wrap,
+                    Padding = new Thickness(0)
+                };
+                previewWrap.Child = _previewBox;
+                body.Children.Add(previewWrap);
+
+                _extraPatternsBox.TextChanged += delegate(object s, TextChangedEventArgs e)
+                {
+                    _perApp.PbExtraPatterns = _extraPatternsBox.Text;
+                    _previewBox.Text = ProxyBridgeController.AutoProcessPatterns(_entry, _perApp.PbExtraPatterns);
+                };
+            }
+
+            body.Children.Add(new TextBlock
+            {
+                Text = "专属代理地址（留空沿用全局）",
+                FontFamily = UIFactory.UiFont,
+                FontSize = 11.5,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = pal.PrimaryText,
+                Margin = new Thickness(0, 0, 0, 5)
+            });
+
+            Border customProxyWrap = UIFactory.CreateRoundedTextBox(_perApp.CustomProxyURL, vm.Config.ProxyURL, pal, true, out _customProxyBox);
+            customProxyWrap.Margin = new Thickness(0, 0, 0, 14);
+            body.Children.Add(customProxyWrap);
+
+            Border div = UIFactory.Divider(pal);
+            div.Margin = new Thickness(0, 0, 0, 10);
+            body.Children.Add(div);
+
+            DockPanel footer = new DockPanel();
+            Border removeBtn = UIFactory.CreateTextButton("移出列表", pal, delegate() { _vm.RemoveManagedApp(_entry); }, 11.5, false, true, false, null);
+            DockPanel.SetDock(removeBtn, Dock.Right);
+            footer.Children.Add(removeBtn);
+
+            Border restartBtn = UIFactory.CreateTextButton(
+                entry.IsRunning ? "重启应用" : "打开应用",
+                pal,
+                delegate()
+                {
+                    Save();
+                    _vm.NavigateTo(ActiveScreen.Apps());
+                    _vm.OpenOrRestartApp(_entry);
+                },
+                11.5, false, false, true, null);
+            restartBtn.HorizontalAlignment = HorizontalAlignment.Left;
+            footer.Children.Add(restartBtn);
+            body.Children.Add(footer);
+
+            Children.Add(UIFactory.CreateScrollViewer(body));
+        }
+
+        private void Save()
+        {
+            _perApp.CustomProxyURL = _customProxyBox != null ? _customProxyBox.Text : "";
+            if (_extraPatternsBox != null) _perApp.PbExtraPatterns = _extraPatternsBox.Text;
+            _vm.UpdatePerAppConfig(_perApp, _entry.Path);
+        }
+    }
+}

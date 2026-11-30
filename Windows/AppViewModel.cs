@@ -1,0 +1,1171 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Linq;
+using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Windows;
+using System.Windows.Threading;
+using Microsoft.Win32;
+
+namespace ProxyLauncher
+{
+    public sealed class AppViewModel : IDisposable
+    {
+        public event Action StateChanged;
+        public event Action<ProxyStatus> ProxyStatusChanged;
+        public event Action<Size> PreferredSizeChanged;
+        public event Action LogsUpdated;
+        public event Action<string> RequestRestartAsAdmin;
+        public event Action RequestQuit;
+
+        private readonly Dispatcher _dispatcher;
+        private readonly ConfigStore _store;
+        private readonly ProxyBridgeController _pbController;
+        private readonly HashSet<string> _proxiedPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        private readonly DispatcherTimer _runningPollTimer;
+
+        private CancellationTokenSource _toastCts;
+        private CancellationTokenSource _pbReloadCts;
+        private bool _isModalDialogOpen;
+
+        public ProxyConfig Config { get; private set; }
+        public List<AppEntry> Apps { get; private set; }
+        public ProxyStatus ProxyStatus { get; private set; }
+        public ActiveScreen ActiveScreen { get; private set; }
+        public string BusyAppPath { get; private set; }
+        public ToastMessage Toast { get; private set; }
+        public PendingActionAlert PendingAlert { get; private set; }
+        public bool LaunchAtLogin { get; private set; }
+        public bool IsLaunchAtLoginElevatedTask { get; private set; }
+        public ProxyBridgeEngineState PbState { get; private set; }
+        public List<ProxyBridgeLogLine> PbLogs { get; private set; }
+        public bool IsModalDialogOpen { get { return _isModalDialogOpen; } }
+
+        public bool IsAdmin { get { return Win32Interop.IsRunningAsAdmin(); } }
+
+        public string ProxyBridgeExePath
+        {
+            get { return ProxyBridgeController.FindExecutablePath(Config.ProxyBridgeCustomDir); }
+        }
+
+        public bool IsProxyBridgeInstalled
+        {
+            get { return !string.IsNullOrEmpty(ProxyBridgeExePath); }
+        }
+
+        public string ConfigPath { get { return _store.ConfigPath; } }
+
+        public AppViewModel(Dispatcher dispatcher)
+        {
+            _dispatcher = dispatcher;
+            _store = new ConfigStore();
+            _pbController = new ProxyBridgeController(_store.ConfigDir);
+
+            Apps = new List<AppEntry>();
+            ProxyStatus = ProxyStatus.Checking();
+            ActiveScreen = ActiveScreen.Apps();
+            PbLogs = new List<ProxyBridgeLogLine>();
+
+            Config = _store.Load();
+            if (IsAdmin)
+            {
+                LaunchAtLoginManager.UpgradeRegistryToElevatedTaskIfNeeded();
+            }
+            RefreshLaunchAtLoginState();
+
+            RefreshAppsInternal();
+            InitializeDefaultsIfNeeded();
+
+            if (!IsProxyBridgeInstalled)
+            {
+                PbState = ProxyBridgeEngineState.NotInstalled();
+            }
+            else if (!IsAdmin)
+            {
+                PbState = ProxyBridgeEngineState.NeedAdmin();
+            }
+            else
+            {
+                PbState = ProxyBridgeEngineState.Stopped();
+            }
+
+            _pbController.StateChanged += delegate(ProxyBridgeEngineState state)
+            {
+                RunOnUI(delegate()
+                {
+                    PbState = state;
+                    NotifyStateChanged();
+                    NotifyPreferredSize();
+                });
+            };
+
+            _pbController.LogAppended += delegate(ProxyBridgeLogLine line)
+            {
+                RunOnUI(delegate()
+                {
+                    PbLogs.Add(line);
+                    if (PbLogs.Count > 600)
+                    {
+                        int directIdx = PbLogs.FindIndex(delegate(ProxyBridgeLogLine item)
+                        {
+                            return item.Text.IndexOf("via direct", StringComparison.OrdinalIgnoreCase) >= 0;
+                        });
+                        if (directIdx >= 0) PbLogs.RemoveAt(directIdx);
+                        else PbLogs.RemoveRange(0, PbLogs.Count - 600);
+                    }
+                    Action handler = LogsUpdated;
+                    if (handler != null) handler();
+                });
+            };
+
+            _runningPollTimer = new DispatcherTimer(DispatcherPriority.Background, _dispatcher);
+            _runningPollTimer.Interval = TimeSpan.FromSeconds(2.5);
+            _runningPollTimer.Tick += delegate(object s, EventArgs e)
+            {
+                SyncRunningStatesAsync();
+            };
+
+            Task.Run(async delegate()
+            {
+                await CheckProxyAsync();
+                if (IsProxyBridgeInstalled && Config.ProxyBridgeEnabled && IsAdmin)
+                {
+                    await ApplyProxyBridgeNowAsync();
+                }
+            });
+        }
+
+        private void InitializeDefaultsIfNeeded()
+        {
+            bool dirty = false;
+
+            if (IsProxyBridgeInstalled && !Config.ProxyBridgeInitialized)
+            {
+                if (Config.ProxyBridgeAppPaths.Count == 0)
+                {
+                    for (int i = 0; i < Apps.Count; i++)
+                    {
+                        AppEntry app = Apps[i];
+                        if (app.IsAntigravity || string.Equals(app.Name, "Gemini", StringComparison.OrdinalIgnoreCase))
+                        {
+                            Config.ProxyBridgeAppPaths.Add(app.Path);
+                            app.IsProxyBridgeSelected = true;
+                        }
+                    }
+                }
+                Config.ProxyBridgeInitialized = true;
+                dirty = true;
+            }
+
+            if (!Config.ManagedAppsInitialized)
+            {
+                List<string> ordered = new List<string>();
+                HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                Action<string> appendIfExists = delegate(string raw)
+                {
+                    string std = ProxyURLParser.StandardizePath(raw);
+                    if (!string.IsNullOrEmpty(std) && File.Exists(std) && seen.Add(std))
+                    {
+                        ordered.Add(std);
+                    }
+                };
+
+                for (int i = 0; i < Config.ProxyBridgeAppPaths.Count; i++) appendIfExists(Config.ProxyBridgeAppPaths[i]);
+                for (int i = 0; i < Config.PinnedPaths.Count; i++) appendIfExists(Config.PinnedPaths[i]);
+                foreach (string k in Config.UsageHistory.Keys) appendIfExists(k);
+
+                if (ordered.Count == 0)
+                {
+                    for (int i = 0; i < Apps.Count; i++)
+                    {
+                        AppEntry app = Apps[i];
+                        if (app.IsAntigravity || string.Equals(app.Name, "Gemini", StringComparison.OrdinalIgnoreCase))
+                        {
+                            appendIfExists(app.Path);
+                        }
+                    }
+                }
+
+                Config.ManagedAppPaths = ordered;
+                Config.ManagedAppsInitialized = true;
+                dirty = true;
+            }
+
+            if (dirty) SaveConfig();
+        }
+
+        public Size PreferredPopoverSize
+        {
+            get
+            {
+                switch (ActiveScreen.Kind)
+                {
+                    case ActiveScreenKind.Apps:
+                        int totalTiles = ManagedApps.Count + 1;
+                        int rows = Math.Max(1, (totalTiles + 3) / 4);
+                        int visibleRows = Math.Min(rows, 3);
+                        double headerHeight = 54;
+                        double adminExtra = (IsProxyBridgeInstalled && Config.ProxyBridgeEnabled && !IsAdmin) ? 40 : 0;
+                        double errorExtra = (PbState.Kind == ProxyBridgeEngineStateKind.Error && IsProxyBridgeInstalled && Config.ProxyBridgeEnabled) ? 44 : 0;
+                        double alertExtra = PendingAlert != null ? 66 : 0;
+                        double gridHeight = visibleRows * 86 + 22;
+                        return new Size(336, headerHeight + adminExtra + errorExtra + alertExtra + gridHeight);
+                    case ActiveScreenKind.AddApps:
+                        return new Size(364, 440);
+                    case ActiveScreenKind.Logs:
+                        return new Size(364, 400);
+                    case ActiveScreenKind.Settings:
+                        return new Size(336, IsProxyBridgeInstalled ? (IsAdmin ? 415 : 460) : 395);
+                    case ActiveScreenKind.AppDetail:
+                        return new Size(336, IsProxyBridgeInstalled ? 390 : 280);
+                    default:
+                        return new Size(336, 260);
+                }
+            }
+        }
+
+        public void NotifyPreferredSize()
+        {
+            Action<Size> handler = PreferredSizeChanged;
+            if (handler != null) handler(PreferredPopoverSize);
+        }
+
+        public void OnPopoverOpened()
+        {
+            _runningPollTimer.Start();
+            SyncRunningStatesAsync();
+            if (!IsProxyBridgeInstalled)
+            {
+                PbState = ProxyBridgeEngineState.NotInstalled();
+            }
+            else if (!IsAdmin && PbState.Kind != ProxyBridgeEngineStateKind.NeedAdmin)
+            {
+                PbState = ProxyBridgeEngineState.NeedAdmin();
+            }
+            NotifyStateChanged();
+            Task.Run(async delegate() { await CheckProxyAsync(); });
+        }
+
+        public void OnPopoverClosed()
+        {
+            _runningPollTimer.Stop();
+            if (PendingAlert != null)
+            {
+                PendingAlert = null;
+                NotifyStateChanged();
+            }
+        }
+
+        public void NavigateTo(ActiveScreen screen)
+        {
+            ActiveScreen = screen;
+            NotifyStateChanged();
+            NotifyPreferredSize();
+        }
+
+        public async Task CheckProxyAsync()
+        {
+            RunOnUI(delegate()
+            {
+                ProxyStatus = ProxyStatus.Checking();
+                NotifyStateChanged();
+            });
+            ProxyStatus status = await ProxyProbe.CheckAsync(Config.ProxyURL);
+            RunOnUI(delegate()
+            {
+                ProxyStatus = status;
+                Action<ProxyStatus> handler = ProxyStatusChanged;
+                if (handler != null) handler(status);
+                NotifyStateChanged();
+            });
+        }
+
+        public void RefreshApps()
+        {
+            RefreshAppsInternal();
+            NotifyStateChanged();
+            NotifyPreferredSize();
+        }
+
+        private void RefreshAppsInternal()
+        {
+            HashSet<string> running = AppLauncher.SnapshotRunningPaths();
+            HashSet<string> pinned = new HashSet<string>(Config.PinnedPaths, StringComparer.OrdinalIgnoreCase);
+            HashSet<string> pbSelected = new HashSet<string>(Config.ProxyBridgeAppPaths, StringComparer.OrdinalIgnoreCase);
+            Apps = AppScanner.Scan(pinned, Config.CustomAppPaths, running, _proxiedPaths, pbSelected);
+        }
+
+        private void SyncRunningStatesAsync()
+        {
+            Task.Run(delegate()
+            {
+                HashSet<string> running = AppLauncher.SnapshotRunningPaths();
+                RunOnUI(delegate()
+                {
+                    bool changed = false;
+                    for (int i = 0; i < Apps.Count; i++)
+                    {
+                        AppEntry entry = Apps[i];
+                        bool nowRunning = AppScanner.IsPathRunning(entry.Path, running);
+                        if (!nowRunning) _proxiedPaths.Remove(entry.Path);
+                        bool nowProxied = nowRunning && _proxiedPaths.Contains(entry.Path);
+                        if (entry.IsRunning != nowRunning || entry.IsProxiedByUs != nowProxied)
+                        {
+                            entry.IsRunning = nowRunning;
+                            entry.IsProxiedByUs = nowProxied;
+                            changed = true;
+                        }
+                    }
+                    if (changed) NotifyStateChanged();
+                });
+            });
+        }
+
+        // ── Managed / Unmanaged Lists ────────────────────────────────────────
+
+        private HashSet<string> GetManagedSet()
+        {
+            HashSet<string> set = new HashSet<string>(Config.ManagedAppPaths, StringComparer.OrdinalIgnoreCase);
+            for (int i = 0; i < Config.ProxyBridgeAppPaths.Count; i++) set.Add(Config.ProxyBridgeAppPaths[i]);
+            return set;
+        }
+
+        public List<AppEntry> ManagedApps
+        {
+            get
+            {
+                HashSet<string> managed = GetManagedSet();
+                List<AppEntry> list = new List<AppEntry>();
+                for (int i = 0; i < Apps.Count; i++)
+                {
+                    if (managed.Contains(Apps[i].Path)) list.Add(Apps[i]);
+                }
+
+                list.Sort(delegate(AppEntry lhs, AppEntry rhs)
+                {
+                    if (lhs.IsProxyBridgeSelected != rhs.IsProxyBridgeSelected)
+                        return lhs.IsProxyBridgeSelected ? -1 : 1;
+                    AppUsageRecord lRec = GetUsageRecord(lhs.Path);
+                    AppUsageRecord rRec = GetUsageRecord(rhs.Path);
+                    if (Math.Abs(lRec.LastLaunchedAt - rRec.LastLaunchedAt) > 0.001)
+                        return lRec.LastLaunchedAt > rRec.LastLaunchedAt ? -1 : 1;
+                    return StringComparer.CurrentCultureIgnoreCase.Compare(lhs.Name, rhs.Name);
+                });
+                return list;
+            }
+        }
+
+        public List<AppEntry> GetAllUnmanagedApps(string query)
+        {
+            HashSet<string> managed = GetManagedSet();
+            string q = (query ?? "").Trim();
+            List<AppEntry> list = new List<AppEntry>();
+            for (int i = 0; i < Apps.Count; i++)
+            {
+                AppEntry e = Apps[i];
+                if (managed.Contains(e.Path)) continue;
+                if (q.Length > 0)
+                {
+                    bool hit = e.Name.IndexOf(q, StringComparison.OrdinalIgnoreCase) >= 0
+                        || e.ExecutableName.IndexOf(q, StringComparison.OrdinalIgnoreCase) >= 0
+                        || e.Path.IndexOf(q, StringComparison.OrdinalIgnoreCase) >= 0
+                        || (!string.IsNullOrEmpty(e.PackageName) && e.PackageName.IndexOf(q, StringComparison.OrdinalIgnoreCase) >= 0)
+                        || (!string.IsNullOrEmpty(e.Aumid) && e.Aumid.IndexOf(q, StringComparison.OrdinalIgnoreCase) >= 0);
+                    if (!hit) continue;
+                }
+                list.Add(e);
+            }
+            list.Sort(delegate(AppEntry a, AppEntry b)
+            {
+                return StringComparer.CurrentCultureIgnoreCase.Compare(a.Name, b.Name);
+            });
+            return list;
+        }
+
+        public AppEntry FindAppByPath(string path)
+        {
+            for (int i = 0; i < Apps.Count; i++)
+            {
+                if (string.Equals(Apps[i].Path, path, StringComparison.OrdinalIgnoreCase)) return Apps[i];
+            }
+            return null;
+        }
+
+        public void AddManagedApp(AppEntry entry, bool enableProxy)
+        {
+            AddUniquePath(Config.ManagedAppPaths, entry.Path);
+            RecordUsage(entry.Path);
+
+            if (enableProxy && IsProxyBridgeInstalled)
+            {
+                SetProxyBridgeSelected(true, entry);
+            }
+            else
+            {
+                SaveConfig();
+                NotifyStateChanged();
+                NotifyPreferredSize();
+                ShowToast(ToastKind.Success, string.Format("已添加「{0}」到列表", entry.Name));
+            }
+        }
+
+        public void RemoveManagedApp(AppEntry entry)
+        {
+            bool wasPbSelected = ContainsPath(Config.ProxyBridgeAppPaths, entry.Path);
+            RemovePath(Config.ManagedAppPaths, entry.Path);
+            RemovePath(Config.ProxyBridgeAppPaths, entry.Path);
+            RemovePath(Config.PinnedPaths, entry.Path);
+            if (entry.IsCustomAdded)
+            {
+                RemovePath(Config.CustomAppPaths, entry.Path);
+            }
+            SaveConfig();
+
+            AppEntry found = FindAppByPath(entry.Path);
+            if (found != null) found.IsProxyBridgeSelected = false;
+
+            if (ActiveScreen.Kind == ActiveScreenKind.AppDetail
+                && string.Equals(ActiveScreen.AppPath, entry.Path, StringComparison.OrdinalIgnoreCase))
+            {
+                ActiveScreen = ActiveScreen.Apps();
+            }
+
+            if (entry.IsCustomAdded)
+            {
+                RefreshAppsInternal();
+            }
+
+            if (wasPbSelected && Config.ProxyBridgeEnabled && IsAdmin)
+            {
+                ScheduleProxyBridgeReload();
+            }
+
+            NotifyStateChanged();
+            NotifyPreferredSize();
+            ShowToast(ToastKind.Info, string.Format("已从列表移除「{0}」", entry.Name));
+        }
+
+        // ── ProxyBridge Controls ─────────────────────────────────────────────
+
+        public void SetProxyBridgeMasterEnabled(bool enabled)
+        {
+            if (!IsProxyBridgeInstalled)
+            {
+                ShowToast(ToastKind.Warning, "未检测到 ProxyBridge，请先安装或在设置中指定路径");
+                return;
+            }
+
+            Config.ProxyBridgeEnabled = enabled;
+            SaveConfig();
+            CancelPendingReload();
+
+            if (enabled)
+            {
+                if (!IsAdmin)
+                {
+                    PbState = ProxyBridgeEngineState.NeedAdmin();
+                    NotifyStateChanged();
+                    NotifyPreferredSize();
+                    TriggerRestartAsAdmin("");
+                    return;
+                }
+                Task.Run(async delegate() { await ApplyProxyBridgeNowAsync(); });
+                ShowToast(ToastKind.Info, "正在启动 ProxyBridge 系统级分流...");
+            }
+            else
+            {
+                Task.Run(async delegate() { await _pbController.StopAsync(); });
+                ShowToast(ToastKind.Info, "已暂停 ProxyBridge 分流（可安全开启 Clash TUN）");
+            }
+            NotifyStateChanged();
+            NotifyPreferredSize();
+        }
+
+        public void SetProxyBridgeSelected(bool selected, AppEntry entry)
+        {
+            if (selected)
+            {
+                AddUniquePath(Config.ManagedAppPaths, entry.Path);
+                AddUniquePath(Config.ProxyBridgeAppPaths, entry.Path);
+                RecordUsage(entry.Path);
+            }
+            else
+            {
+                RemovePath(Config.ProxyBridgeAppPaths, entry.Path);
+            }
+
+            if (selected && IsProxyBridgeInstalled && !Config.ProxyBridgeEnabled)
+            {
+                Config.ProxyBridgeEnabled = true;
+            }
+
+            SaveConfig();
+            AppEntry found = FindAppByPath(entry.Path);
+            if (found != null) found.IsProxyBridgeSelected = selected;
+
+            if (IsProxyBridgeInstalled && Config.ProxyBridgeEnabled)
+            {
+                if (IsAdmin)
+                {
+                    ScheduleProxyBridgeReload();
+                }
+                else
+                {
+                    PbState = ProxyBridgeEngineState.NeedAdmin();
+                }
+
+                if (selected && entry.IsRunning)
+                {
+                    ShowToast(ToastKind.Success, string.Format("已启用「{0}」代理规则（如旧连接未切走可点重启）", entry.Name));
+                }
+                else if (selected)
+                {
+                    ShowToast(ToastKind.Success, string.Format("已为「{0}」开启系统级代理", entry.Name));
+                }
+                else
+                {
+                    ShowToast(ToastKind.Info, string.Format("已取消「{0}」系统级代理", entry.Name));
+                }
+            }
+
+            NotifyStateChanged();
+            NotifyPreferredSize();
+        }
+
+        public void ScheduleProxyBridgeReload()
+        {
+            if (!IsProxyBridgeInstalled || !Config.ProxyBridgeEnabled || !IsAdmin) return;
+            CancelPendingReload();
+
+            CancellationTokenSource cts = new CancellationTokenSource();
+            _pbReloadCts = cts;
+            Task.Run(async delegate()
+            {
+                try
+                {
+                    await Task.Delay(450, cts.Token);
+                    if (!cts.IsCancellationRequested)
+                    {
+                        await ApplyProxyBridgeNowAsync();
+                    }
+                }
+                catch (TaskCanceledException) { }
+            });
+        }
+
+        private void CancelPendingReload()
+        {
+            if (_pbReloadCts != null)
+            {
+                try { _pbReloadCts.Cancel(); } catch { }
+                _pbReloadCts = null;
+            }
+        }
+
+        public async Task ApplyProxyBridgeNowAsync()
+        {
+            if (!IsProxyBridgeInstalled)
+            {
+                RunOnUI(delegate() { PbState = ProxyBridgeEngineState.NotInstalled(); NotifyStateChanged(); });
+                return;
+            }
+            if (!Config.ProxyBridgeEnabled)
+            {
+                await _pbController.StopAsync();
+                return;
+            }
+            if (!IsAdmin)
+            {
+                RunOnUI(delegate() { PbState = ProxyBridgeEngineState.NeedAdmin(); NotifyStateChanged(); NotifyPreferredSize(); });
+                return;
+            }
+
+            List<AppEntry> selected = new List<AppEntry>();
+            HashSet<string> pbSet = new HashSet<string>(Config.ProxyBridgeAppPaths, StringComparer.OrdinalIgnoreCase);
+            for (int i = 0; i < Apps.Count; i++)
+            {
+                if (pbSet.Contains(Apps[i].Path)) selected.Add(Apps[i]);
+            }
+
+            await _pbController.ApplyAsync(Config, selected);
+        }
+
+        public void ClearPBLogs()
+        {
+            PbLogs.Clear();
+            Action handler = LogsUpdated;
+            if (handler != null) handler();
+        }
+
+        public void ExportPBProfile()
+        {
+            List<AppEntry> selected = new List<AppEntry>();
+            HashSet<string> pbSet = new HashSet<string>(Config.ProxyBridgeAppPaths, StringComparer.OrdinalIgnoreCase);
+            for (int i = 0; i < Apps.Count; i++)
+            {
+                if (pbSet.Contains(Apps[i].Path)) selected.Add(Apps[i]);
+            }
+
+            string json;
+            try
+            {
+                json = ProxyBridgeController.BuildProfileJson(Config, selected);
+            }
+            catch
+            {
+                ShowToast(ToastKind.Error, "生成 .pbprofile 失败，请检查代理地址格式");
+                return;
+            }
+
+            _isModalDialogOpen = true;
+            try
+            {
+                SaveFileDialog dlg = new SaveFileDialog();
+                dlg.Title = "导出 ProxyBridge 配置文件";
+                dlg.FileName = "ProxyLauncher-Clash.pbprofile";
+                dlg.Filter = "ProxyBridge Profile (*.pbprofile)|*.pbprofile|JSON Files (*.json)|*.json|All Files (*.*)|*.*";
+                if (dlg.ShowDialog() == true)
+                {
+                    try
+                    {
+                        File.WriteAllText(dlg.FileName, json, new UTF8Encoding(false));
+                        ShowToast(ToastKind.Success, "已导出配置到 " + Path.GetFileName(dlg.FileName));
+                    }
+                    catch (Exception ex)
+                    {
+                        ShowToast(ToastKind.Error, "导出失败：" + ex.Message);
+                    }
+                }
+            }
+            finally
+            {
+                _isModalDialogOpen = false;
+            }
+        }
+
+        public void PickCustomApp()
+        {
+            _isModalDialogOpen = true;
+            try
+            {
+                OpenFileDialog dlg = new OpenFileDialog();
+                dlg.Title = "选择要添加的应用程序 (.exe / .lnk)";
+                dlg.Filter = "应用程序 (*.exe;*.lnk)|*.exe;*.lnk|所有文件 (*.*)|*.*";
+                dlg.Multiselect = true;
+                dlg.DereferenceLinks = false; // We resolve Squirrel shortcuts properly ourselves!
+
+                string progFiles = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+                if (Directory.Exists(progFiles)) dlg.InitialDirectory = progFiles;
+
+                if (dlg.ShowDialog() == true)
+                {
+                    int addedCount = 0;
+                    for (int i = 0; i < dlg.FileNames.Length; i++)
+                    {
+                        string resolved = AppScanner.ResolvePotentialShortcut(dlg.FileNames[i]);
+                        if (string.IsNullOrEmpty(resolved) || !File.Exists(resolved)) continue;
+                        if (!resolved.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)) continue;
+
+                        string std = ProxyURLParser.StandardizePath(resolved);
+                        AddUniquePath(Config.CustomAppPaths, std);
+                        AddUniquePath(Config.ManagedAppPaths, std);
+                        if (IsProxyBridgeInstalled)
+                        {
+                            AddUniquePath(Config.ProxyBridgeAppPaths, std);
+                        }
+                        RecordUsage(std);
+                        addedCount++;
+                    }
+
+                    if (addedCount > 0)
+                    {
+                        SaveConfig();
+                        RefreshAppsInternal();
+                        if (IsProxyBridgeInstalled && Config.ProxyBridgeEnabled && IsAdmin)
+                        {
+                            ScheduleProxyBridgeReload();
+                        }
+                        ActiveScreen = ActiveScreen.Apps();
+                        NotifyStateChanged();
+                        NotifyPreferredSize();
+                        ShowToast(ToastKind.Success, string.Format("已添加 {0} 个应用", addedCount));
+                    }
+                }
+            }
+            finally
+            {
+                _isModalDialogOpen = false;
+            }
+        }
+
+        public void PickProxyBridgeDir()
+        {
+            _isModalDialogOpen = true;
+            try
+            {
+                OpenFileDialog dlg = new OpenFileDialog();
+                dlg.Title = "定位 ProxyBridge_CLI.exe 所在位置";
+                dlg.Filter = "ProxyBridge CLI (ProxyBridge_CLI.exe)|ProxyBridge_CLI.exe|可执行文件 (*.exe)|*.exe";
+                if (Directory.Exists(@"C:\Program Files\ProxyBridge"))
+                {
+                    dlg.InitialDirectory = @"C:\Program Files\ProxyBridge";
+                }
+                if (dlg.ShowDialog() == true)
+                {
+                    string dir = Path.GetDirectoryName(dlg.FileName);
+                    string cli = Path.Combine(dir, "ProxyBridge_CLI.exe");
+                    string dll = Path.Combine(dir, "ProxyBridgeCore.dll");
+                    if (!File.Exists(cli) || !File.Exists(dll))
+                    {
+                        ShowToast(ToastKind.Error, "所选目录缺少 ProxyBridge_CLI.exe 或 ProxyBridgeCore.dll");
+                        return;
+                    }
+                    Config.ProxyBridgeCustomDir = dir;
+                    SaveConfig();
+                    RecheckProxyBridgeInstallation();
+                }
+            }
+            finally
+            {
+                _isModalDialogOpen = false;
+            }
+        }
+
+        public void RecheckProxyBridgeInstallation()
+        {
+            if (IsProxyBridgeInstalled)
+            {
+                if (!IsAdmin)
+                {
+                    PbState = ProxyBridgeEngineState.NeedAdmin();
+                    ShowToast(ToastKind.Info, "已检测到 ProxyBridge（需以管理员权限启动生效）");
+                }
+                else
+                {
+                    PbState = ProxyBridgeEngineState.Stopped();
+                    if (Config.ProxyBridgeEnabled)
+                    {
+                        Task.Run(async delegate() { await ApplyProxyBridgeNowAsync(); });
+                    }
+                    ShowToast(ToastKind.Success, "已检测到 ProxyBridge");
+                }
+            }
+            else
+            {
+                PbState = ProxyBridgeEngineState.NotInstalled();
+                ShowToast(ToastKind.Warning, "未检测到 ProxyBridge，请先安装");
+            }
+            NotifyStateChanged();
+            NotifyPreferredSize();
+        }
+
+        public void OpenProxyBridgeDownloadPage()
+        {
+            try
+            {
+                Process.Start(new ProcessStartInfo("https://github.com/InterceptSuite/ProxyBridge/releases") { UseShellExecute = true });
+            }
+            catch { }
+        }
+
+        public void TriggerRestartAsAdmin(string extraArgs)
+        {
+            Action<string> handler = RequestRestartAsAdmin;
+            if (handler != null) handler(extraArgs ?? "");
+        }
+
+        public void TriggerRestartAsAdmin()
+        {
+            TriggerRestartAsAdmin("");
+        }
+
+        public void TriggerQuit()
+        {
+            Action handler = RequestQuit;
+            if (handler != null) handler();
+        }
+
+        // ── Usage & Per-App Config ───────────────────────────────────────────
+
+        public AppUsageRecord GetUsageRecord(string path)
+        {
+            AppUsageRecord rec;
+            if (Config.UsageHistory.TryGetValue(path, out rec)) return rec;
+            return new AppUsageRecord();
+        }
+
+        public void RecordUsage(string path)
+        {
+            AppUsageRecord rec;
+            if (!Config.UsageHistory.TryGetValue(path, out rec))
+            {
+                rec = new AppUsageRecord();
+                Config.UsageHistory[path] = rec;
+            }
+            rec.LaunchCount += 1;
+            rec.LastLaunchedAt = (DateTime.UtcNow - new DateTime(1970, 1, 1)).TotalSeconds;
+            SaveConfig();
+        }
+
+        public PerAppConfig GetPerAppConfig(string path)
+        {
+            PerAppConfig cfg;
+            if (Config.PerAppConfigs.TryGetValue(path, out cfg)) return cfg.Clone();
+            return new PerAppConfig();
+        }
+
+        public void UpdatePerAppConfig(PerAppConfig perApp, string path)
+        {
+            if (perApp.IsCustomized)
+            {
+                Config.PerAppConfigs[path] = perApp.Clone();
+            }
+            else
+            {
+                Config.PerAppConfigs.Remove(path);
+            }
+            SaveConfig();
+            if (ContainsPath(Config.ProxyBridgeAppPaths, path) && Config.ProxyBridgeEnabled && IsAdmin)
+            {
+                ScheduleProxyBridgeReload();
+            }
+            NotifyStateChanged();
+        }
+
+        public void UpdateGlobalSettings(string rawProxyURL, ProxyBridgeProxyType pbType, bool enableDNS)
+        {
+            string oldURL = Config.ProxyURL;
+            ProxyBridgeProxyType oldType = Config.ProxyBridgeProxyType;
+            bool oldDNS = Config.ProxyBridgeEnableDNS;
+
+            string norm = ProxyURLParser.Normalize(rawProxyURL);
+            Config.ProxyURL = string.IsNullOrEmpty(norm) ? "http://127.0.0.1:7897" : norm;
+            Config.ProxyBridgeProxyType = pbType;
+            Config.ProxyBridgeEnableDNS = enableDNS;
+            SaveConfig();
+
+            if (Config.ProxyBridgeEnabled && IsAdmin
+                && (oldURL != Config.ProxyURL || oldType != pbType || oldDNS != enableDNS))
+            {
+                ScheduleProxyBridgeReload();
+            }
+            NotifyStateChanged();
+        }
+
+        public void RefreshLaunchAtLoginState()
+        {
+            IsLaunchAtLoginElevatedTask = LaunchAtLoginManager.IsElevatedTaskEnabled;
+            LaunchAtLogin = IsLaunchAtLoginElevatedTask || LaunchAtLoginManager.IsEnabled;
+        }
+
+        public void UpdateLaunchAtLogin(bool enabled)
+        {
+            if (enabled && IsProxyBridgeInstalled && !IsAdmin)
+            {
+                // Auto-request UAC elevation so we can register the UAC-free HighestAvailable logon task directly
+                TriggerRestartAsAdmin("--enable-autostart");
+                RefreshLaunchAtLoginState();
+                NotifyStateChanged();
+                return;
+            }
+
+            string err;
+            if (LaunchAtLoginManager.SetEnabled(enabled, out err))
+            {
+                RefreshLaunchAtLoginState();
+                ShowToast(ToastKind.Success, enabled
+                    ? (IsLaunchAtLoginElevatedTask ? "已开启开机自启（管理员免 UAC 模式）" : "已开启开机自动启动")
+                    : "已关闭开机自动启动");
+            }
+            else
+            {
+                RefreshLaunchAtLoginState();
+                ShowToast(ToastKind.Error, "设置开机启动失败：" + err);
+            }
+            NotifyStateChanged();
+        }
+
+        public void SaveConfig()
+        {
+            _store.Save(Config);
+        }
+
+        // ── App Launch / Restart / Quit ──────────────────────────────────────
+
+        public void ActivateOrOpenApp(AppEntry entry)
+        {
+            if (AppLauncher.TryActivateApp(entry))
+            {
+                return;
+            }
+
+            // If ProxyBridge is installed, enabled, and elevated: launch normally so ProxyBridge handles traffic transparently
+            if (IsProxyBridgeInstalled && Config.ProxyBridgeEnabled && IsAdmin)
+            {
+                Task.Run(async delegate()
+                {
+                    await ExecuteLaunchAsync(entry, false, false, false);
+                });
+            }
+            else
+            {
+                RequestProxyLaunch(entry, false);
+            }
+        }
+
+        public void OpenOrRestartApp(AppEntry entry)
+        {
+            bool useEnvProxy = !(IsProxyBridgeInstalled && Config.ProxyBridgeEnabled && IsAdmin && entry.IsProxyBridgeSelected);
+            if (useEnvProxy)
+            {
+                RequestProxyLaunch(entry, true);
+            }
+            else
+            {
+                Task.Run(async delegate()
+                {
+                    await ExecuteLaunchAsync(entry, false, entry.IsRunning, false);
+                });
+            }
+        }
+
+        public void RequestProxyLaunch(AppEntry entry, bool restartIfRunning)
+        {
+            Task.Run(async delegate()
+            {
+                PerAppConfig perApp = GetPerAppConfig(entry.Path);
+                string effectiveProxy = string.IsNullOrWhiteSpace(perApp.CustomProxyURL)
+                    ? Config.ProxyURL
+                    : perApp.CustomProxyURL;
+
+                if (Config.WarnWhenProxyOffline)
+                {
+                    ProxyStatus probe = await ProxyProbe.CheckAsync(effectiveProxy);
+                    if (string.Equals(effectiveProxy, Config.ProxyURL, StringComparison.OrdinalIgnoreCase))
+                    {
+                        RunOnUI(delegate()
+                        {
+                            ProxyStatus = probe;
+                            Action<ProxyStatus> handler = ProxyStatusChanged;
+                            if (handler != null) handler(probe);
+                            NotifyStateChanged();
+                        });
+                    }
+                    if (!probe.IsOnline)
+                    {
+                        RunOnUI(delegate()
+                        {
+                            PendingAlert = PendingActionAlert.ProxyOffline(entry, restartIfRunning);
+                            NotifyStateChanged();
+                            NotifyPreferredSize();
+                        });
+                        return;
+                    }
+                }
+
+                await ExecuteLaunchAsync(entry, true, restartIfRunning, false);
+            });
+        }
+
+        public async Task ExecuteLaunchAsync(AppEntry entry, bool useProxy, bool restartIfRunning, bool forceQuit)
+        {
+            RunOnUI(delegate() { BusyAppPath = entry.Path; NotifyStateChanged(); });
+            try
+            {
+                PerAppConfig perApp = GetPerAppConfig(entry.Path);
+                bool wasRunning = entry.IsRunning;
+                LaunchResult result = await AppLauncher.LaunchAsync(entry, useProxy, Config, perApp, restartIfRunning, forceQuit);
+
+                RunOnUI(delegate()
+                {
+                    switch (result.Kind)
+                    {
+                        case LaunchResultKind.Launched:
+                            RecordUsage(entry.Path);
+                            if (useProxy)
+                            {
+                                _proxiedPaths.Add(entry.Path);
+                                string verb = (restartIfRunning && wasRunning) ? "代理重启" : "代理启动";
+                                ShowToast(ToastKind.Success, string.Format("已{0} {1}", verb, entry.Name));
+                            }
+                            else
+                            {
+                                _proxiedPaths.Remove(entry.Path);
+                                bool isPB = IsProxyBridgeInstalled && Config.ProxyBridgeEnabled && IsAdmin && entry.IsProxyBridgeSelected;
+                                string verb = (restartIfRunning && wasRunning) ? "重启" : "打开";
+                                ShowToast(
+                                    isPB ? ToastKind.Success : ToastKind.Info,
+                                    isPB
+                                        ? string.Format("已{0} {1}（由 ProxyBridge 接管代理）", verb, entry.Name)
+                                        : string.Format("已直连{0} {1}", verb, entry.Name));
+                            }
+                            break;
+
+                        case LaunchResultKind.TimeoutWaitingForQuit:
+                            PendingAlert = PendingActionAlert.QuitTimedOut(entry, useProxy);
+                            NotifyPreferredSize();
+                            break;
+
+                        case LaunchResultKind.Failed:
+                            ShowToast(ToastKind.Error, string.Format("启动 {0} 失败：{1}", entry.Name, result.ErrorMessage));
+                            break;
+                    }
+                });
+
+                if (result.Kind == LaunchResultKind.Launched)
+                {
+                    await Task.Delay(350);
+                    SyncRunningStatesAsync();
+                }
+            }
+            finally
+            {
+                RunOnUI(delegate() { BusyAppPath = null; NotifyStateChanged(); });
+            }
+        }
+
+        public void DismissPendingAlert()
+        {
+            PendingAlert = null;
+            NotifyStateChanged();
+            NotifyPreferredSize();
+        }
+
+        public void QuitOnly(AppEntry entry)
+        {
+            Task.Run(async delegate()
+            {
+                RunOnUI(delegate() { BusyAppPath = entry.Path; NotifyStateChanged(); });
+                try
+                {
+                    bool exited = await AppLauncher.QuitAppAsync(entry, false);
+                    RunOnUI(delegate()
+                    {
+                        if (exited)
+                        {
+                            _proxiedPaths.Remove(entry.Path);
+                            SyncRunningStatesAsync();
+                            ShowToast(ToastKind.Info, "已退出 " + entry.Name);
+                        }
+                        else
+                        {
+                            ShowToast(ToastKind.Warning, entry.Name + " 未响应退出，请检查是否有未保存内容");
+                        }
+                    });
+                }
+                finally
+                {
+                    RunOnUI(delegate() { BusyAppPath = null; NotifyStateChanged(); });
+                }
+            });
+        }
+
+        public void RevealInExplorer(AppEntry entry)
+        {
+            try
+            {
+                if (File.Exists(entry.Path))
+                {
+                    Process.Start("explorer.exe", "/select,\"" + entry.Path + "\"");
+                }
+            }
+            catch { }
+        }
+
+        public void ShowToast(ToastKind kind, string text)
+        {
+            RunOnUI(delegate()
+            {
+                if (_toastCts != null)
+                {
+                    try { _toastCts.Cancel(); } catch { }
+                }
+                ToastMessage msg = new ToastMessage(kind, text);
+                Toast = msg;
+                NotifyStateChanged();
+
+                CancellationTokenSource cts = new CancellationTokenSource();
+                _toastCts = cts;
+                Task.Run(async delegate()
+                {
+                    try
+                    {
+                        await Task.Delay(3800, cts.Token);
+                        if (!cts.IsCancellationRequested)
+                        {
+                            RunOnUI(delegate()
+                            {
+                                if (Toast != null && Toast.Id == msg.Id)
+                                {
+                                    Toast = null;
+                                    NotifyStateChanged();
+                                }
+                            });
+                        }
+                    }
+                    catch (TaskCanceledException) { }
+                });
+            });
+        }
+
+        public void StopProxyBridgeForTermination()
+        {
+            CancelPendingReload();
+            _pbController.StopSyncForTermination();
+        }
+
+        public void Dispose()
+        {
+            _runningPollTimer.Stop();
+            CancelPendingReload();
+            if (_toastCts != null)
+            {
+                try { _toastCts.Cancel(); } catch { }
+            }
+            _pbController.Dispose();
+        }
+
+        private void RunOnUI(Action action)
+        {
+            if (_dispatcher.CheckAccess())
+            {
+                action();
+            }
+            else
+            {
+                _dispatcher.BeginInvoke(action);
+            }
+        }
+
+        private void NotifyStateChanged()
+        {
+            Action handler = StateChanged;
+            if (handler != null) handler();
+        }
+
+        private static bool ContainsPath(List<string> list, string target)
+        {
+            for (int i = 0; i < list.Count; i++)
+            {
+                if (string.Equals(list[i], target, StringComparison.OrdinalIgnoreCase)) return true;
+            }
+            return false;
+        }
+
+        private static void AddUniquePath(List<string> list, string path)
+        {
+            if (!ContainsPath(list, path)) list.Add(path);
+        }
+
+        private static void RemovePath(List<string> list, string target)
+        {
+            list.RemoveAll(delegate(string p)
+            {
+                return string.Equals(p, target, StringComparison.OrdinalIgnoreCase);
+            });
+        }
+    }
+}
