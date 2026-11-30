@@ -1,0 +1,17 @@
+# Build artifacts
+build/
+*.app/
+*.icns
+*.iconset/
+
+# macOS metadata
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+
+# Editor / IDE
+.vscode/
+.idea/
+*.swp
+*.swo

@@ -1,0 +1,225 @@
+import AppKit
+import SwiftUI
+
+@MainActor
+final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
+    private var statusItem: NSStatusItem!
+    private var popover: NSPopover!
+    private var viewModel: AppViewModel!
+    private var eventMonitor: Any?
+    private var sigtermSource: DispatchSourceSignal?
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        // 单实例保护：防止菜单栏出现重复图标
+        if let bundleId = Bundle.main.bundleIdentifier {
+            let others = NSRunningApplication.runningApplications(withBundleIdentifier: bundleId)
+                .filter { $0.processIdentifier != ProcessInfo.processInfo.processIdentifier }
+            if !others.isEmpty {
+                NSApp.terminate(nil)
+                return
+            }
+        }
+
+        NSApp.setActivationPolicy(.accessory)
+
+        // 捕获 SIGTERM/SIGINT，确保通过 kill/pkill 退出时同样走 applicationWillTerminate 清理隧道
+        signal(SIGTERM, SIG_IGN)
+        let src = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
+        src.setEventHandler {
+            NSApp.terminate(nil)
+        }
+        src.resume()
+        self.sigtermSource = src
+
+        let vm = AppViewModel()
+        self.viewModel = vm
+
+        let pop = NSPopover()
+        pop.contentSize = vm.preferredPopoverSize
+        pop.behavior = .transient
+        pop.animates = true
+        pop.delegate = self
+        pop.contentViewController = NSHostingController(rootView: PopoverRootView(vm: vm))
+        self.popover = pop
+
+        vm.onPreferredSizeChanged = { [weak self] size in
+            self?.popover?.contentSize = size
+        }
+
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        self.statusItem = item
+
+        if let button = item.button {
+            updateStatusIcon(for: .checking)
+            button.target = self
+            button.action = #selector(handleStatusBarClick(_:))
+            button.sendAction(on: [.leftMouseUp, .rightMouseUp])
+            button.toolTip = "ProxyLauncher - 选择软件走代理启动"
+        }
+
+        vm.onProxyStatusChanged = { [weak self] status in
+            self?.updateStatusIcon(for: status)
+        }
+
+        vm.onRunModalPanel = { [weak self] action in
+            guard let self else {
+                action()
+                return
+            }
+            let prevBehavior = self.popover.behavior
+            self.popover.behavior = .applicationDefined
+            action()
+            self.popover.behavior = prevBehavior
+            if !self.popover.isShown {
+                self.showPopover()
+            }
+        }
+
+        // 启动后短暂延迟自动弹出一次弹窗，方便用户直接看到并开始使用
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+            self?.showPopover()
+        }
+    }
+
+    private func updateStatusIcon(for status: ProxyStatus) {
+        guard let button = statusItem?.button else { return }
+        let symbolName: String
+        let tooltip: String
+        switch status {
+        case .online:
+            symbolName = "network"
+            tooltip = "ProxyLauncher · \(status.label)"
+        case .offline:
+            symbolName = "network.slash"
+            tooltip = "ProxyLauncher · \(status.label)"
+        case .checking:
+            symbolName = "network"
+            tooltip = "ProxyLauncher · 正在检测代理..."
+        case .invalid:
+            symbolName = "exclamationmark.triangle"
+            tooltip = "ProxyLauncher · \(status.label)"
+        }
+
+        let config = NSImage.SymbolConfiguration(pointSize: 14, weight: .medium)
+        if let image = NSImage(systemSymbolName: symbolName, accessibilityDescription: "ProxyLauncher")?
+            .withSymbolConfiguration(config) {
+            image.isTemplate = true
+            button.image = image
+        }
+        button.toolTip = tooltip
+    }
+
+    @objc private func handleStatusBarClick(_ sender: AnyObject?) {
+        guard let event = NSApp.currentEvent else {
+            togglePopover()
+            return
+        }
+        if event.type == .rightMouseUp {
+            showContextMenu()
+        } else {
+            togglePopover()
+        }
+    }
+
+    private func togglePopover() {
+        if popover.isShown {
+            closePopover()
+        } else {
+            showPopover()
+        }
+    }
+
+    private func showPopover() {
+        guard let button = statusItem?.button else { return }
+        viewModel.onPopoverOpened()
+        popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+        NSApp.activate(ignoringOtherApps: true)
+        popover.contentViewController?.view.window?.makeKey()
+
+        if eventMonitor == nil {
+            eventMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
+                Task { @MainActor in
+                    guard let self, self.popover.isShown, self.popover.behavior == .transient else { return }
+                    self.closePopover()
+                }
+            }
+        }
+    }
+
+    private func closePopover() {
+        popover.performClose(nil)
+        removeEventMonitor()
+    }
+
+    private func removeEventMonitor() {
+        if let monitor = eventMonitor {
+            NSEvent.removeMonitor(monitor)
+            eventMonitor = nil
+        }
+    }
+
+    func popoverDidClose(_ notification: Notification) {
+        removeEventMonitor()
+        viewModel.pendingAlert = nil
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        viewModel?.stopProxyBridgeForTermination()
+    }
+
+    private func showContextMenu() {
+        closePopover()
+        let menu = NSMenu()
+
+        let statusLine = NSMenuItem(title: viewModel.proxyStatus.label, action: nil, keyEquivalent: "")
+        statusLine.isEnabled = false
+        menu.addItem(statusLine)
+
+        menu.addItem(.separator())
+
+        let openItem = NSMenuItem(title: "打开 ProxyLauncher", action: #selector(menuOpenPopover), keyEquivalent: "")
+        openItem.target = self
+        menu.addItem(openItem)
+
+        if viewModel.isProxyBridgeInstalled {
+            let toggleTitle = viewModel.config.proxyBridgeEnabled ? "暂停系统级分流" : "开启系统级分流"
+            let pbItem = NSMenuItem(title: toggleTitle, action: #selector(menuToggleProxyBridge), keyEquivalent: "")
+            pbItem.target = self
+            menu.addItem(pbItem)
+        }
+
+        menu.addItem(.separator())
+
+        let quitItem = NSMenuItem(title: "退出 ProxyLauncher", action: #selector(menuQuit), keyEquivalent: "q")
+        quitItem.target = self
+        menu.addItem(quitItem)
+
+        statusItem.menu = menu
+        statusItem.button?.performClick(nil)
+        statusItem.menu = nil
+    }
+
+    @objc private func menuOpenPopover() {
+        showPopover()
+    }
+
+    @objc private func menuToggleProxyBridge() {
+        viewModel.setProxyBridgeMasterEnabled(!viewModel.config.proxyBridgeEnabled)
+    }
+
+    @objc private func menuQuit() {
+        NSApp.terminate(nil)
+    }
+}
+
+// 启动时先清除可能从 Electron 终端继承的环境变量，避免影响后续被代理启动的 Electron 应用
+unsetenv("ELECTRON_RUN_AS_NODE")
+unsetenv("ELECTRON_NO_ASAR")
+unsetenv("NODE_OPTIONS")
+
+MainActor.assumeIsolated {
+    let app = NSApplication.shared
+    let delegate = AppDelegate()
+    app.delegate = delegate
+    app.run()
+}

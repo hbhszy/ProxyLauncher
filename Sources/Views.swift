@@ -1,0 +1,985 @@
+import AppKit
+import SwiftUI
+
+struct PopoverRootView: View {
+    @ObservedObject var vm: AppViewModel
+
+    var body: some View {
+        let size = vm.preferredPopoverSize
+        VStack(spacing: 0) {
+            switch vm.activeScreen {
+            case .apps:
+                MinimalHomeView(vm: vm)
+            case .addApps:
+                AddAppsView(vm: vm)
+            case .settings:
+                GlobalSettingsView(vm: vm)
+            case .logs:
+                LogsView(vm: vm)
+            case let .appDetail(path):
+                if let entry = vm.apps.first(where: { $0.path == path }) {
+                    AppDetailView(vm: vm, entry: entry)
+                } else {
+                    MinimalHomeView(vm: vm)
+                }
+            }
+        }
+        .frame(width: size.width, height: size.height)
+        .background(Color(nsColor: .windowBackgroundColor))
+        .onChange(of: vm.activeScreen) { _ in vm.notifyPreferredSize() }
+        .onChange(of: vm.managedApps.count) { _ in vm.notifyPreferredSize() }
+        .onChange(of: vm.pbState) { _ in vm.notifyPreferredSize() }
+        .onChange(of: vm.pendingAlert?.id) { _ in vm.notifyPreferredSize() }
+        .onAppear { vm.notifyPreferredSize() }
+    }
+}
+
+// MARK: - 极简图标网格主视图（类 macOS 聚焦搜索启动台）
+
+private struct MinimalHomeView: View {
+    @ObservedObject var vm: AppViewModel
+
+    private let columns = Array(repeating: GridItem(.flexible(), spacing: 6), count: 4)
+
+    var body: some View {
+        VStack(spacing: 0) {
+            headerBar
+            Divider()
+
+            if let alert = vm.pendingAlert {
+                PendingAlertBanner(vm: vm, alert: alert)
+                Divider()
+            }
+
+            if case let .error(msg) = vm.pbState, vm.isProxyBridgeInstalled && vm.config.proxyBridgeEnabled {
+                HStack(spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 11))
+                        .foregroundColor(.orange)
+                    Text(msg)
+                        .font(.system(size: 11))
+                        .foregroundColor(.secondary)
+                        .lineLimit(2)
+                    Spacer()
+                    Button("重试") {
+                        Task { await vm.applyProxyBridgeNow() }
+                    }
+                    .controlSize(.mini)
+                    .buttonStyle(.bordered)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(Color.orange.opacity(0.08))
+                Divider()
+            }
+
+            ScrollView {
+                LazyVGrid(columns: columns, spacing: 8) {
+                    ForEach(vm.managedApps) { entry in
+                        AppGridTile(vm: vm, entry: entry)
+                    }
+                    AddAppGridTile {
+                        vm.activeScreen = .addApps
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 10)
+            }
+            .overlay(alignment: .bottom) {
+                if let toast = vm.toast {
+                    Text(toast.text)
+                        .font(.system(size: 11))
+                        .foregroundColor(toast.kind == .error ? .white : .primary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(
+                            Capsule()
+                                .fill(toast.kind == .error ? Color.red.opacity(0.9) : Color(nsColor: .controlBackgroundColor).opacity(0.96))
+                                .shadow(color: .black.opacity(0.15), radius: 4, y: 1)
+                        )
+                        .padding(.bottom, 8)
+                        .transition(.opacity)
+                }
+            }
+        }
+    }
+
+    private var headerBar: some View {
+        HStack(spacing: 6) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("ProxyLauncher")
+                    .font(.system(size: 13, weight: .semibold))
+                statusLine
+            }
+
+            Spacer()
+
+            if vm.isProxyBridgeInstalled {
+                Toggle(
+                    "",
+                    isOn: Binding(
+                        get: { vm.config.proxyBridgeEnabled },
+                        set: { vm.setProxyBridgeMasterEnabled($0) }
+                    )
+                )
+                .toggleStyle(.switch)
+                .controlSize(.mini)
+                .labelsHidden()
+                .help(vm.config.proxyBridgeEnabled ? "点击暂停系统级分流（开 Clash TUN 前请先关闭）" : "点击开启系统级分流")
+            }
+
+            Button {
+                vm.activeScreen = .settings
+            } label: {
+                Image(systemName: "gearshape")
+                    .font(.system(size: 12.5))
+                    .frame(width: 22, height: 22)
+            }
+            .buttonStyle(.borderless)
+            .help("设置")
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+    }
+
+    private var statusLine: some View {
+        Button {
+            Task { await vm.checkProxy() }
+        } label: {
+            HStack(spacing: 5) {
+                Circle()
+                    .fill(dotColor)
+                    .frame(width: 6, height: 6)
+                Text(statusText)
+                    .font(.system(size: 11))
+                    .foregroundColor(.secondary)
+                    .lineLimit(1)
+            }
+        }
+        .buttonStyle(.plain)
+        .help("点击重新检测代理端口")
+    }
+
+    private var dotColor: Color {
+        if !vm.proxyStatus.isOnline {
+            return vm.proxyStatus == .checking ? .gray : .orange
+        }
+        if vm.isProxyBridgeInstalled {
+            if !vm.config.proxyBridgeEnabled { return .gray }
+            switch vm.pbState {
+            case .running: return .green
+            case .starting: return .blue
+            case .waitingApproval, .error: return .orange
+            default: return .gray
+            }
+        }
+        return .green
+    }
+
+    private var statusText: String {
+        if case let .offline(host, port) = vm.proxyStatus {
+            return "代理未连接 \(host):\(port)"
+        }
+        if case let .invalid(msg) = vm.proxyStatus {
+            return msg
+        }
+        if vm.isProxyBridgeInstalled {
+            if !vm.config.proxyBridgeEnabled {
+                return "已暂停"
+            }
+            switch vm.pbState {
+            case .starting:
+                return "正在应用规则..."
+            case .waitingApproval:
+                return "等待系统扩展授权"
+            case .running:
+                if case let .online(host, port) = vm.proxyStatus {
+                    return "\(host):\(port)"
+                }
+                return "运行中"
+            case .error:
+                return "引擎异常"
+            default:
+                return "已暂停"
+            }
+        }
+        return vm.proxyStatus.label
+    }
+}
+
+// MARK: - 图标网格瓷砖（点击启动，右键开关/配置/移出）
+
+private struct AppGridTile: View {
+    @ObservedObject var vm: AppViewModel
+    let entry: AppEntry
+    @State private var isHovered = false
+
+    private var isProxyOn: Bool {
+        vm.isProxyBridgeInstalled && entry.isProxyBridgeSelected
+    }
+
+    private var isProxyActive: Bool {
+        isProxyOn && vm.config.proxyBridgeEnabled
+    }
+
+    var body: some View {
+        Button {
+            vm.activateOrOpenApp(entry)
+        } label: {
+            VStack(spacing: 4) {
+                ZStack(alignment: .bottomTrailing) {
+                    Image(nsImage: IconCache.shared.icon(forPath: entry.path))
+                        .resizable()
+                        .interpolation(.high)
+                        .frame(width: 46, height: 46)
+                        .saturation(isProxyOn || !vm.isProxyBridgeInstalled ? 1.0 : 0.0)
+                        .opacity(isProxyOn || !vm.isProxyBridgeInstalled ? 1.0 : 0.45)
+
+                    if isProxyOn {
+                        ZStack {
+                            Circle()
+                                .fill(badgeFillColor)
+                                .frame(width: 15, height: 15)
+                            Image(systemName: "network")
+                                .font(.system(size: 8.5, weight: .bold))
+                                .foregroundColor(.white)
+                        }
+                        .overlay(
+                            Circle()
+                                .stroke(Color(nsColor: .windowBackgroundColor), lineWidth: 1.5)
+                        )
+                        .offset(x: 1, y: 1)
+                    }
+                }
+                .frame(width: 48, height: 48)
+
+                Text(entry.name)
+                    .font(.system(size: 11, weight: entry.isRunning ? .medium : .regular))
+                    .foregroundColor(isProxyOn || !vm.isProxyBridgeInstalled ? .primary : .secondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
+            .frame(maxWidth: .infinity)
+            .frame(height: 74)
+            .padding(.horizontal, 2)
+            .background(
+                RoundedRectangle(cornerRadius: 10)
+                    .fill(tileBackgroundColor)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovered = $0 }
+        .help(tooltipText)
+        .contextMenu {
+            if vm.isProxyBridgeInstalled {
+                Button {
+                    vm.setProxyBridgeSelected(!entry.isProxyBridgeSelected, for: entry)
+                } label: {
+                    Label(
+                        entry.isProxyBridgeSelected ? "暂停代理" : "开启代理",
+                        systemImage: entry.isProxyBridgeSelected ? "pause.circle" : "checkmark.shield"
+                    )
+                }
+            }
+
+            if !vm.isProxyBridgeInstalled || !vm.config.proxyBridgeEnabled {
+                Button {
+                    vm.requestProxyLaunch(entry, restartIfRunning: entry.isRunning)
+                } label: {
+                    Label("环境变量代理启动", systemImage: "network")
+                }
+            }
+
+            Divider()
+
+            if entry.isRunning {
+                Button {
+                    vm.openOrRestartApp(entry)
+                } label: {
+                    Label("重启应用", systemImage: "arrow.clockwise")
+                }
+
+                Button {
+                    vm.quitOnly(entry)
+                } label: {
+                    Label("退出应用", systemImage: "xmark.circle")
+                }
+            } else {
+                Button {
+                    vm.activateOrOpenApp(entry)
+                } label: {
+                    Label("打开应用", systemImage: "play")
+                }
+            }
+
+            Button {
+                vm.activeScreen = .appDetail(entry.path)
+            } label: {
+                Label("配置规则...", systemImage: "slider.horizontal.3")
+            }
+
+            Divider()
+
+            Button(role: .destructive) {
+                vm.removeManagedApp(entry)
+            } label: {
+                Label("移出列表", systemImage: "trash")
+            }
+        }
+    }
+
+    private var badgeFillColor: Color {
+        guard isProxyActive else { return .secondary }
+        return entry.isRunning ? .green : .accentColor
+    }
+
+    private var tileBackgroundColor: Color {
+        if isHovered { return Color.primary.opacity(0.09) }
+        if entry.isRunning { return Color.primary.opacity(0.045) }
+        return Color.clear
+    }
+
+    private var tooltipText: String {
+        let runningText = entry.isRunning ? "运行中" : "未运行"
+        let state = isProxyActive ? "已走代理" : (isProxyOn ? "引擎已暂停" : "当前直连")
+        return "\(entry.name)（\(runningText) · \(state)）"
+    }
+}
+
+private struct AddAppGridTile: View {
+    let action: () -> Void
+    @State private var isHovered = false
+
+    var body: some View {
+        Button(action: action) {
+            VStack(spacing: 4) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 11)
+                        .strokeBorder(
+                            Color.secondary.opacity(isHovered ? 0.55 : 0.30),
+                            style: StrokeStyle(lineWidth: 1.2, dash: [4, 3])
+                        )
+                        .background(
+                            RoundedRectangle(cornerRadius: 11)
+                                .fill(Color.primary.opacity(isHovered ? 0.06 : 0.02))
+                        )
+                        .frame(width: 42, height: 42)
+
+                    Image(systemName: "plus")
+                        .font(.system(size: 18, weight: .light))
+                        .foregroundColor(.secondary)
+                }
+                .frame(width: 48, height: 48)
+
+                Text("添加")
+                    .font(.system(size: 11))
+                    .foregroundColor(.secondary)
+            }
+            .frame(maxWidth: .infinity)
+            .frame(height: 74)
+            .background(
+                RoundedRectangle(cornerRadius: 10)
+                    .fill(isHovered ? Color.primary.opacity(0.05) : Color.clear)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovered = $0 }
+        .help("添加需要走代理的应用")
+    }
+}
+
+// MARK: - 添加应用页（聚焦搜索风格 4 列图标网格）
+
+private struct AddAppsView: View {
+    @ObservedObject var vm: AppViewModel
+    @State private var query = ""
+
+    private let columns = Array(repeating: GridItem(.flexible(), spacing: 6), count: 4)
+
+    private var candidates: [AppEntry] {
+        vm.allUnmanagedApps(matching: query)
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Button {
+                    vm.activeScreen = .apps
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "chevron.left")
+                        Text("返回")
+                    }
+                    .font(.system(size: 12.5))
+                }
+                .buttonStyle(.plain)
+
+                Spacer()
+                Text("添加应用")
+                    .font(.system(size: 13.5, weight: .semibold))
+                Spacer()
+
+                Button {
+                    vm.pickCustomApp()
+                } label: {
+                    Text("浏览...")
+                        .font(.system(size: 12))
+                }
+                .buttonStyle(.borderless)
+                .help("从其他文件夹选择 .app")
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+
+            Divider()
+
+            HStack(spacing: 6) {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 12))
+                    .foregroundColor(.secondary)
+                TextField("搜索本机应用，点击图标即添加...", text: $query)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 12.5))
+                if !query.isEmpty {
+                    Button {
+                        query = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 12))
+                            .foregroundColor(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 6)
+            .background(
+                RoundedRectangle(cornerRadius: 7)
+                    .fill(Color(nsColor: .controlBackgroundColor))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 7)
+                    .stroke(Color.primary.opacity(0.08), lineWidth: 1)
+            )
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+
+            Divider()
+
+            ScrollView {
+                if candidates.isEmpty {
+                    Text("未找到可添加的应用")
+                        .font(.system(size: 12))
+                        .foregroundColor(.secondary)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 60)
+                } else {
+                    LazyVGrid(columns: columns, spacing: 8) {
+                        ForEach(candidates) { entry in
+                            AddCandidateTile(entry: entry) {
+                                vm.addManagedApp(entry, enableProxy: true)
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 10)
+                }
+            }
+        }
+    }
+}
+
+private struct AddCandidateTile: View {
+    let entry: AppEntry
+    let onAdd: () -> Void
+    @State private var isHovered = false
+
+    var body: some View {
+        Button(action: onAdd) {
+            VStack(spacing: 4) {
+                ZStack(alignment: .topTrailing) {
+                    Image(nsImage: IconCache.shared.icon(forPath: entry.path))
+                        .resizable()
+                        .interpolation(.high)
+                        .frame(width: 42, height: 42)
+
+                    if isHovered {
+                        Image(systemName: "plus.circle.fill")
+                            .font(.system(size: 14))
+                            .foregroundColor(.accentColor)
+                            .background(Circle().fill(Color(nsColor: .windowBackgroundColor)))
+                            .offset(x: 3, y: -3)
+                    }
+                }
+                .frame(width: 46, height: 46)
+
+                Text(entry.name)
+                    .font(.system(size: 10.5))
+                    .foregroundColor(.primary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
+            .frame(maxWidth: .infinity)
+            .frame(height: 70)
+            .padding(.horizontal, 2)
+            .background(
+                RoundedRectangle(cornerRadius: 9)
+                    .fill(isHovered ? Color.primary.opacity(0.07) : Color.clear)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovered = $0 }
+        .help("点击添加并开启「\(entry.name)」的系统级代理")
+    }
+}
+
+// MARK: - 异常提示横幅
+
+private struct PendingAlertBanner: View {
+    @ObservedObject var vm: AppViewModel
+    let alert: PendingActionAlert
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            switch alert.reason {
+            case let .proxyOffline(entry, restartIfRunning):
+                Text("代理端口未连接，仍要启动「\(entry.name)」吗？")
+                    .font(.system(size: 12))
+                HStack(spacing: 8) {
+                    Button("仍走代理") {
+                        vm.pendingAlert = nil
+                        Task { await vm.executeLaunch(entry, useProxy: true, restartIfRunning: restartIfRunning) }
+                    }
+                    .controlSize(.small)
+                    Button("直连") {
+                        vm.pendingAlert = nil
+                        Task { await vm.executeLaunch(entry, useProxy: false, restartIfRunning: restartIfRunning) }
+                    }
+                    .controlSize(.small)
+                    Spacer()
+                    Button("取消") { vm.pendingAlert = nil }
+                        .controlSize(.small)
+                        .buttonStyle(.borderless)
+                }
+
+            case let .quitTimedOut(entry, useProxy):
+                Text("「\(entry.name)」未响应退出。")
+                    .font(.system(size: 12))
+                HStack(spacing: 8) {
+                    Button("强制重启") {
+                        vm.pendingAlert = nil
+                        Task { await vm.executeLaunch(entry, useProxy: useProxy, restartIfRunning: true, forceQuit: true) }
+                    }
+                    .controlSize(.small)
+                    Spacer()
+                    Button("取消") { vm.pendingAlert = nil }
+                        .controlSize(.small)
+                        .buttonStyle(.borderless)
+                }
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 9)
+        .background(Color.orange.opacity(0.09))
+    }
+}
+
+// MARK: - 实时日志视图（从设置页进入，平时不干扰主界面）
+
+private struct LogsView: View {
+    @ObservedObject var vm: AppViewModel
+    @State private var onlyProxied = true
+
+    private var displayedLogs: [ProxyBridgeLogLine] {
+        let base = onlyProxied
+            ? vm.pbLogs.filter { !$0.text.localizedCaseInsensitiveContains("via direct") }
+            : vm.pbLogs
+        return Array(base.reversed())
+    }
+
+    private func cleanText(_ raw: String) -> String {
+        if raw.hasPrefix("["), raw.count > 11 {
+            let idx = raw.index(raw.startIndex, offsetBy: 10)
+            if raw[raw.index(raw.startIndex, offsetBy: 9)] == "]" && raw[idx] == " " {
+                return String(raw[raw.index(after: idx)...])
+            }
+        }
+        return raw
+    }
+
+    private func lineColor(_ item: ProxyBridgeLogLine) -> Color {
+        if item.isError { return .red }
+        if item.text.localizedCaseInsensitiveContains("via direct") { return .secondary }
+        if item.text.contains(" via ") { return .green }
+        return .primary
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Button {
+                    vm.activeScreen = .settings
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "chevron.left")
+                        Text("设置")
+                    }
+                    .font(.system(size: 12.5))
+                }
+                .buttonStyle(.plain)
+
+                Spacer()
+                Text("连接日志")
+                    .font(.system(size: 13.5, weight: .semibold))
+                Spacer()
+
+                Button("清空") {
+                    vm.clearPBLogs()
+                }
+                .controlSize(.small)
+                .buttonStyle(.borderless)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+
+            Divider()
+
+            HStack {
+                Toggle("仅看代理", isOn: $onlyProxied)
+                    .toggleStyle(.checkbox)
+                    .font(.system(size: 11))
+                Spacer()
+                Text("最新在顶 · \(displayedLogs.count) 条")
+                    .font(.system(size: 10.5))
+                    .foregroundColor(.secondary)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 6)
+
+            Divider()
+
+            if displayedLogs.isEmpty {
+                Text("暂无代理连接记录")
+                    .font(.system(size: 12))
+                    .foregroundColor(.secondary)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 4) {
+                        ForEach(displayedLogs) { item in
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(item.timestamp)
+                                    .font(.system(size: 9.5, design: .monospaced))
+                                    .foregroundColor(.secondary)
+                                Text(cleanText(item.text))
+                                    .font(.system(size: 10.5, design: .monospaced))
+                                    .foregroundColor(lineColor(item))
+                                    .textSelection(.enabled)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            .padding(.vertical, 2)
+                            Divider().opacity(0.35)
+                        }
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                }
+            }
+        }
+    }
+}
+
+// MARK: - 极简设置视图
+
+private struct GlobalSettingsView: View {
+    @ObservedObject var vm: AppViewModel
+
+    @State private var proxyURL: String = ""
+    @State private var pbProxyType: ProxyBridgeProxyType = .socks5
+    @State private var pbEnableDNS: Bool = true
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Button {
+                    saveAndClose()
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "chevron.left")
+                        Text("返回")
+                    }
+                    .font(.system(size: 12.5))
+                }
+                .buttonStyle(.plain)
+
+                Spacer()
+                Text("设置")
+                    .font(.system(size: 13.5, weight: .semibold))
+                Spacer()
+
+                Button("完成") {
+                    saveAndClose()
+                }
+                .controlSize(.small)
+                .buttonStyle(.borderedProminent)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+
+            Divider()
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("代理地址")
+                            .font(.system(size: 12, weight: .semibold))
+                        TextField("http://127.0.0.1:7897", text: $proxyURL)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.system(size: 12.5, design: .monospaced))
+
+                        HStack(spacing: 6) {
+                            presetButton("Clash Verge :7897", value: "http://127.0.0.1:7897")
+                            presetButton("Clash :7890", value: "http://127.0.0.1:7890")
+                        }
+                    }
+
+                    if vm.isProxyBridgeInstalled {
+                        VStack(alignment: .leading, spacing: 10) {
+                            HStack {
+                                Text("转发协议")
+                                    .font(.system(size: 12, weight: .medium))
+                                Spacer()
+                                Picker("", selection: $pbProxyType) {
+                                    ForEach(ProxyBridgeProxyType.allCases) { t in
+                                        Text(t.rawValue.uppercased()).tag(t)
+                                    }
+                                }
+                                .pickerStyle(.segmented)
+                                .labelsHidden()
+                                .frame(width: 140)
+                            }
+
+                            Toggle("远程 DNS 解析（遇公司 VPN 冲突可关）", isOn: $pbEnableDNS)
+                                .font(.system(size: 12))
+                        }
+                    }
+
+                    Toggle(
+                        "开机自动启动",
+                        isOn: Binding(
+                            get: { vm.launchAtLogin },
+                            set: { vm.updateLaunchAtLogin($0) }
+                        )
+                    )
+                    .font(.system(size: 12))
+
+                    if vm.isProxyBridgeInstalled {
+                        Divider()
+
+                        HStack(spacing: 8) {
+                            Button("查看连接日志") {
+                                saveOnly()
+                                vm.activeScreen = .logs
+                            }
+                            .controlSize(.small)
+
+                            Button("导出 .pbprofile") {
+                                saveOnly()
+                                vm.exportPBProfile()
+                            }
+                            .controlSize(.small)
+
+                            Spacer()
+                        }
+                    }
+
+                    Divider()
+
+                    HStack {
+                        Spacer()
+                        Button(role: .destructive) {
+                            NSApplication.shared.terminate(nil)
+                        } label: {
+                            Text("退出 ProxyLauncher")
+                                .font(.system(size: 11.5))
+                        }
+                        .buttonStyle(.borderless)
+                        Spacer()
+                    }
+                }
+                .padding(14)
+            }
+        }
+        .onAppear {
+            proxyURL = vm.config.proxyURL
+            pbProxyType = vm.config.proxyBridgeProxyType
+            pbEnableDNS = vm.config.proxyBridgeEnableDNS
+        }
+    }
+
+    private func presetButton(_ title: String, value: String) -> some View {
+        Button(title) {
+            proxyURL = value
+        }
+        .controlSize(.mini)
+        .buttonStyle(.bordered)
+    }
+
+    private func saveOnly() {
+        let oldURL = vm.config.proxyURL
+        let oldType = vm.config.proxyBridgeProxyType
+        let oldDNS = vm.config.proxyBridgeEnableDNS
+
+        vm.config.proxyURL = ProxyURLParser.normalize(proxyURL).isEmpty
+            ? "http://127.0.0.1:7897"
+            : ProxyURLParser.normalize(proxyURL)
+        vm.config.proxyBridgeProxyType = pbProxyType
+        vm.config.proxyBridgeEnableDNS = pbEnableDNS
+        vm.saveConfig()
+
+        if vm.config.proxyBridgeEnabled
+            && (oldURL != vm.config.proxyURL || oldType != pbProxyType || oldDNS != pbEnableDNS) {
+            vm.scheduleProxyBridgeReload()
+        }
+    }
+
+    private func saveAndClose() {
+        saveOnly()
+        vm.activeScreen = .apps
+        vm.showToast(.success, "设置已保存")
+        Task { await vm.checkProxy() }
+    }
+}
+
+// MARK: - 精简单应用配置视图
+
+private struct AppDetailView: View {
+    @ObservedObject var vm: AppViewModel
+    let entry: AppEntry
+
+    @State private var perApp: PerAppConfig = PerAppConfig()
+
+    private var previewPatterns: String {
+        ProxyBridgeController.autoProcessPatterns(for: entry, extra: perApp.pbExtraPatterns)
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Button {
+                    save()
+                    vm.activeScreen = .apps
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "chevron.left")
+                        Text("返回")
+                    }
+                    .font(.system(size: 12.5))
+                }
+                .buttonStyle(.plain)
+
+                Spacer()
+                Text(entry.name)
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .lineLimit(1)
+                Spacer()
+
+                Button("完成") {
+                    save()
+                    vm.activeScreen = .apps
+                    vm.showToast(.success, "已保存配置")
+                }
+                .controlSize(.small)
+                .buttonStyle(.borderedProminent)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+
+            Divider()
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    if vm.isProxyBridgeInstalled {
+                        VStack(alignment: .leading, spacing: 5) {
+                            Text("协议")
+                                .font(.system(size: 11.5, weight: .semibold))
+                            Picker("", selection: $perApp.pbProtocol) {
+                                ForEach(ProxyBridgeProtocol.allCases) { p in
+                                    Text(p.displayName).tag(p)
+                                }
+                            }
+                            .pickerStyle(.segmented)
+                            .labelsHidden()
+                        }
+
+                        VStack(alignment: .leading, spacing: 5) {
+                            Text("补充进程名（可选，分号分隔）")
+                                .font(.system(size: 11.5, weight: .semibold))
+                            TextField("例如：helper_bin", text: $perApp.pbExtraPatterns)
+                                .textFieldStyle(.roundedBorder)
+                                .font(.system(size: 11.5, design: .monospaced))
+                        }
+
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("当前匹配规则")
+                                .font(.system(size: 10.5))
+                                .foregroundColor(.secondary)
+                            Text(previewPatterns)
+                                .font(.system(size: 10.5, design: .monospaced))
+                                .foregroundColor(.secondary)
+                                .textSelection(.enabled)
+                                .padding(6)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 6)
+                                        .fill(Color.primary.opacity(0.04))
+                                )
+                        }
+                    }
+
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text("专属代理地址（留空沿用全局）")
+                            .font(.system(size: 11.5, weight: .semibold))
+                        TextField(vm.config.proxyURL, text: $perApp.customProxyURL)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.system(size: 12, design: .monospaced))
+                    }
+
+                    Divider()
+
+                    HStack {
+                        Button(entry.isRunning ? "重启应用" : "打开应用") {
+                            save()
+                            vm.activeScreen = .apps
+                            vm.openOrRestartApp(entry)
+                        }
+                        .controlSize(.small)
+
+                        Spacer()
+
+                        Button(role: .destructive) {
+                            vm.removeManagedApp(entry)
+                        } label: {
+                            Text("移出列表")
+                        }
+                        .controlSize(.small)
+                        .buttonStyle(.borderless)
+                    }
+                }
+                .padding(14)
+            }
+        }
+        .onAppear {
+            perApp = vm.perAppConfig(for: entry.path)
+        }
+    }
+
+    private func save() {
+        vm.updatePerAppConfig(perApp, for: entry.path)
+    }
+}

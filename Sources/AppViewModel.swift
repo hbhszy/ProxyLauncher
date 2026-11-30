@@ -1,0 +1,751 @@
+import AppKit
+import Combine
+import Foundation
+import SwiftUI
+import UniformTypeIdentifiers
+
+enum ActiveScreen: Equatable {
+    case apps
+    case addApps
+    case settings
+    case logs
+    case appDetail(String) // app path
+}
+
+struct PendingActionAlert: Identifiable {
+    enum Reason {
+        case proxyOffline(AppEntry, restartIfRunning: Bool)
+        case quitTimedOut(AppEntry, useProxy: Bool)
+    }
+
+    let id = UUID()
+    let reason: Reason
+}
+
+@MainActor
+final class AppViewModel: ObservableObject {
+    @Published var config: ProxyConfig
+    @Published var apps: [AppEntry] = []
+    @Published var searchText: String = ""
+    @Published var proxyStatus: ProxyStatus = .checking
+    @Published var activeScreen: ActiveScreen = .apps
+    @Published var busyAppPath: String? = nil
+    @Published var toast: ToastMessage? = nil
+    @Published var pendingAlert: PendingActionAlert? = nil
+    @Published var launchAtLogin: Bool = LaunchAtLoginManager.isEnabled
+
+    // ProxyBridge 引擎状态与实时日志
+    @Published var pbState: ProxyBridgeEngineState = ProxyBridgeController.isInstalled ? .stopped : .notInstalled
+    @Published var pbLogs: [ProxyBridgeLogLine] = []
+
+    /// 供 AppDelegate 订阅，用于更新菜单栏状态图标
+    var onProxyStatusChanged: ((ProxyStatus) -> Void)?
+    /// 供 AppDelegate 控制弹出 NSOpenPanel / NSSavePanel 时防止 Popover 关闭
+    var onRunModalPanel: ((() -> Void) -> Void)?
+    /// 供 AppDelegate 根据内容动态调整 Popover 尺寸
+    var onPreferredSizeChanged: ((NSSize) -> Void)?
+
+    private let store = ConfigStore()
+    private let pbController = ProxyBridgeController()
+    private var proxiedPaths = Set<String>()
+    private var observers: [NSObjectProtocol] = []
+    private var toastTask: Task<Void, Never>?
+    private var pbReloadTask: Task<Void, Never>?
+
+    var isProxyBridgeInstalled: Bool {
+        ProxyBridgeController.isInstalled
+    }
+
+    var preferredPopoverSize: NSSize {
+        switch activeScreen {
+        case .apps:
+            // 网格每行 4 个（包含末尾的「+ 添加」瓷砖）
+            let totalTiles = managedApps.count + 1
+            let rows = max(1, (totalTiles + 3) / 4)
+            let visibleRows = min(rows, 3)
+            let headerHeight: CGFloat = 50
+            let errorExtra: CGFloat = {
+                if case .error = pbState, isProxyBridgeInstalled && config.proxyBridgeEnabled { return 42 }
+                return 0
+            }()
+            let alertExtra: CGFloat = pendingAlert != nil ? 62 : 0
+            let gridHeight: CGFloat = CGFloat(visibleRows) * 82 + 20
+            return NSSize(width: 320, height: headerHeight + errorExtra + alertExtra + gridHeight)
+        case .addApps:
+            return NSSize(width: 348, height: 420)
+        case .logs:
+            return NSSize(width: 320, height: 380)
+        case .settings, .appDetail:
+            return NSSize(width: 312, height: 340)
+        }
+    }
+
+    func notifyPreferredSize() {
+        onPreferredSizeChanged?(preferredPopoverSize)
+    }
+
+    init() {
+        var loaded = store.load()
+
+        // 首次升级适配 ProxyBridge 时，若本机已安装 Gemini / Antigravity 则自动默认勾选
+        if ProxyBridgeController.isInstalled && !loaded.proxyBridgeInitialized {
+            let fm = FileManager.default
+            var defaults: [String] = []
+            for candidate in ["/Applications/Gemini.app", "/Applications/Antigravity.app"] {
+                if fm.fileExists(atPath: candidate) {
+                    defaults.append(URL(fileURLWithPath: candidate).standardizedFileURL.path)
+                }
+            }
+            if loaded.proxyBridgeAppPaths.isEmpty {
+                loaded.proxyBridgeAppPaths = defaults
+            }
+            loaded.proxyBridgeInitialized = true
+            store.save(loaded)
+        }
+
+        // 首次升级适配极简白名单模式：自动把已启用/置顶/用过的应用纳入主列表
+        if !loaded.managedAppsInitialized {
+            let fm = FileManager.default
+            var ordered: [String] = []
+            var seen = Set<String>()
+            func appendIfExists(_ raw: String) {
+                let std = URL(fileURLWithPath: raw).standardizedFileURL.path
+                guard !seen.contains(std), fm.fileExists(atPath: std) else { return }
+                seen.insert(std)
+                ordered.append(std)
+            }
+            for p in loaded.proxyBridgeAppPaths { appendIfExists(p) }
+            for p in loaded.pinnedPaths { appendIfExists(p) }
+            for p in loaded.usageHistory.keys { appendIfExists(p) }
+            if ordered.isEmpty {
+                for candidate in ["/Applications/Gemini.app", "/Applications/Antigravity.app"] {
+                    appendIfExists(candidate)
+                }
+            }
+            loaded.managedAppPaths = ordered
+            loaded.managedAppsInitialized = true
+            store.save(loaded)
+        }
+
+        self.config = loaded
+
+        pbController.onStateChanged = { [weak self] state in
+            self?.pbState = state
+        }
+        pbController.onLogAppended = { [weak self] line in
+            guard let self else { return }
+            self.pbLogs.append(line)
+            if self.pbLogs.count > 600 {
+                // 优先淘汰旧的 DIRECT 日志，保留代理与系统状态日志
+                if let idx = self.pbLogs.firstIndex(where: { $0.text.localizedCaseInsensitiveContains("via direct") }) {
+                    self.pbLogs.remove(at: idx)
+                } else {
+                    self.pbLogs.removeFirst(self.pbLogs.count - 600)
+                }
+            }
+        }
+
+        setupWorkspaceObservers()
+        refreshApps()
+
+        Task {
+            await checkProxy()
+            if ProxyBridgeController.isInstalled && self.config.proxyBridgeEnabled {
+                await self.applyProxyBridgeNow()
+            }
+        }
+    }
+
+    deinit {
+        let nc = NSWorkspace.shared.notificationCenter
+        for obs in observers {
+            nc.removeObserver(obs)
+        }
+    }
+
+    func stopProxyBridgeForTermination() {
+        pbReloadTask?.cancel()
+        pbController.stopSyncForTermination()
+    }
+
+    private func setupWorkspaceObservers() {
+        let nc = NSWorkspace.shared.notificationCenter
+        let launchObs = nc.addObserver(
+            forName: NSWorkspace.didLaunchApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.syncRunningStates()
+            }
+        }
+
+        let termObs = nc.addObserver(
+            forName: NSWorkspace.didTerminateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+            let terminatedPath = app?.bundleURL?.standardizedFileURL.path
+            Task { @MainActor in
+                if let p = terminatedPath {
+                    let stillRunning = NSWorkspace.shared.runningApplications.contains {
+                        $0.bundleURL?.standardizedFileURL.path == p
+                    }
+                    if !stillRunning {
+                        self?.proxiedPaths.remove(p)
+                    }
+                }
+                self?.syncRunningStates()
+            }
+        }
+
+        observers = [launchObs, termObs]
+    }
+
+    func onPopoverOpened() {
+        syncRunningStates()
+        if !ProxyBridgeController.isInstalled {
+            pbState = .notInstalled
+        }
+        Task {
+            await checkProxy()
+        }
+    }
+
+    func checkProxy() async {
+        proxyStatus = .checking
+        let status = await ProxyProbe.check(rawURL: config.proxyURL)
+        proxyStatus = status
+        onProxyStatusChanged?(status)
+    }
+
+    func refreshApps() {
+        let running = AppLauncher.snapshotRunningApps()
+        let pinned = Set(config.pinnedPaths)
+        let pbSelected = Set(config.proxyBridgeAppPaths)
+        apps = AppScanner.scan(
+            pinnedPaths: pinned,
+            customAppPaths: config.customAppPaths,
+            runningPaths: running.paths,
+            runningBundleIds: running.bundleIds,
+            proxiedPaths: proxiedPaths,
+            proxyBridgeSelectedPaths: pbSelected
+        )
+    }
+
+    func syncRunningStates() {
+        let running = AppLauncher.snapshotRunningApps()
+        for idx in apps.indices {
+            let entry = apps[idx]
+            let isRunning = running.paths.contains(entry.path)
+                || (!entry.bundleId.isEmpty && running.bundleIds.contains(entry.bundleId))
+            apps[idx].isRunning = isRunning
+            if !isRunning {
+                proxiedPaths.remove(entry.path)
+            }
+            apps[idx].isProxiedByUs = isRunning && proxiedPaths.contains(entry.path)
+        }
+    }
+
+    // MARK: - 极简主列表 & 搜索发现
+
+    var filteredApps: [AppEntry] {
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else { return apps }
+        return apps.filter {
+            $0.name.localizedCaseInsensitiveContains(query)
+                || $0.bundleId.localizedCaseInsensitiveContains(query)
+                || $0.executableName.localizedCaseInsensitiveContains(query)
+                || $0.path.localizedCaseInsensitiveContains(query)
+        }
+    }
+
+    var managedAppSet: Set<String> {
+        Set(config.managedAppPaths).union(config.proxyBridgeAppPaths)
+    }
+
+    /// 主界面展示的应用：只包含用户加入管理的软件（已开启代理优先，其次按最近使用/名称）
+    var managedApps: [AppEntry] {
+        let managed = managedAppSet
+        return filteredApps
+            .filter { managed.contains($0.path) }
+            .sorted { lhs, rhs in
+                if lhs.isProxyBridgeSelected != rhs.isProxyBridgeSelected {
+                    return lhs.isProxyBridgeSelected
+                }
+                let lRec = usageRecord(for: lhs.path)
+                let rRec = usageRecord(for: rhs.path)
+                if lRec.lastLaunchedAt != rRec.lastLaunchedAt {
+                    return lRec.lastLaunchedAt > rRec.lastLaunchedAt
+                }
+                return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
+            }
+    }
+
+    /// 未加入主列表的本机其他应用（用于添加应用页或搜索时快捷添加）
+    var unmanagedApps: [AppEntry] {
+        let managed = managedAppSet
+        return filteredApps
+            .filter { !managed.contains($0.path) }
+            .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+    }
+
+    func allUnmanagedApps(matching query: String) -> [AppEntry] {
+        let managed = managedAppSet
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        return apps
+            .filter { !managed.contains($0.path) }
+            .filter { entry in
+                guard !q.isEmpty else { return true }
+                return entry.name.localizedCaseInsensitiveContains(q)
+                    || entry.bundleId.localizedCaseInsensitiveContains(q)
+                    || entry.executableName.localizedCaseInsensitiveContains(q)
+            }
+            .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+    }
+
+    func addManagedApp(_ entry: AppEntry, enableProxy: Bool = true) {
+        if !config.managedAppPaths.contains(entry.path) {
+            config.managedAppPaths.append(entry.path)
+        }
+        recordUsage(for: entry.path)
+        if enableProxy && isProxyBridgeInstalled {
+            setProxyBridgeSelected(true, for: entry)
+        } else {
+            saveConfig()
+            showToast(.success, "已添加「\(entry.name)」到列表")
+        }
+    }
+
+    func removeManagedApp(_ entry: AppEntry) {
+        let wasPBSelected = config.proxyBridgeAppPaths.contains(entry.path)
+        config.managedAppPaths.removeAll { $0 == entry.path }
+        config.proxyBridgeAppPaths.removeAll { $0 == entry.path }
+        config.pinnedPaths.removeAll { $0 == entry.path }
+        if entry.isCustomAdded {
+            config.customAppPaths.removeAll { $0 == entry.path }
+        }
+        saveConfig()
+        if let idx = apps.firstIndex(where: { $0.path == entry.path }) {
+            apps[idx].isProxyBridgeSelected = false
+        }
+        if case let .appDetail(p) = activeScreen, p == entry.path {
+            activeScreen = .apps
+        }
+        if entry.isCustomAdded {
+            refreshApps()
+        }
+        if wasPBSelected && config.proxyBridgeEnabled {
+            scheduleProxyBridgeReload()
+        }
+        showToast(.info, "已从列表移除「\(entry.name)」")
+    }
+
+    var proxiedRunningCount: Int {
+        apps.filter(\.isProxiedByUs).count
+    }
+
+    var selectedProxyBridgeApps: [AppEntry] {
+        apps.filter(\.isProxyBridgeSelected)
+    }
+
+    // MARK: - ProxyBridge 引擎控制
+
+    func setProxyBridgeMasterEnabled(_ enabled: Bool) {
+        guard isProxyBridgeInstalled else {
+            showToast(.warning, "未检测到 /Applications/ProxyBridge.app")
+            return
+        }
+        config.proxyBridgeEnabled = enabled
+        saveConfig()
+
+        pbReloadTask?.cancel()
+        if enabled {
+            Task {
+                await applyProxyBridgeNow()
+            }
+            showToast(.info, "正在启动 ProxyBridge 系统级分流...")
+        } else {
+            Task {
+                await pbController.stop()
+            }
+            showToast(.info, "已暂停 ProxyBridge 分流（可安全开启 Clash TUN）")
+        }
+    }
+
+    func setProxyBridgeSelected(_ selected: Bool, for entry: AppEntry) {
+        if selected {
+            if !config.managedAppPaths.contains(entry.path) {
+                config.managedAppPaths.append(entry.path)
+            }
+            if !config.proxyBridgeAppPaths.contains(entry.path) {
+                config.proxyBridgeAppPaths.append(entry.path)
+            }
+            recordUsage(for: entry.path)
+        } else {
+            config.proxyBridgeAppPaths.removeAll { $0 == entry.path }
+        }
+
+        // 若用户打开了某应用的系统级代理开关但总开关关着，自动打开总开关更直觉
+        if selected && isProxyBridgeInstalled && !config.proxyBridgeEnabled {
+            config.proxyBridgeEnabled = true
+        }
+
+        saveConfig()
+        if let idx = apps.firstIndex(where: { $0.path == entry.path }) {
+            apps[idx].isProxyBridgeSelected = selected
+        }
+
+        if isProxyBridgeInstalled && config.proxyBridgeEnabled {
+            scheduleProxyBridgeReload()
+            if selected && entry.isRunning {
+                showToast(.success, "已启用「\(entry.name)」代理规则（如旧连接未切走可点重启）")
+            } else if selected {
+                showToast(.success, "已为「\(entry.name)」开启系统级代理")
+            } else {
+                showToast(.info, "已取消「\(entry.name)」系统级代理")
+            }
+        }
+    }
+
+    func scheduleProxyBridgeReload() {
+        guard isProxyBridgeInstalled && config.proxyBridgeEnabled else { return }
+        pbReloadTask?.cancel()
+        pbReloadTask = Task {
+            try? await Task.sleep(nanoseconds: 450_000_000)
+            if !Task.isCancelled {
+                await applyProxyBridgeNow()
+            }
+        }
+    }
+
+    func applyProxyBridgeNow() async {
+        guard isProxyBridgeInstalled else {
+            pbState = .notInstalled
+            return
+        }
+        guard config.proxyBridgeEnabled else {
+            await pbController.stop()
+            return
+        }
+        let selected = apps.filter { config.proxyBridgeAppPaths.contains($0.path) }
+        await pbController.apply(config: config, selectedApps: selected)
+    }
+
+    func clearPBLogs() {
+        pbLogs.removeAll()
+    }
+
+    func exportPBProfile() {
+        let saveAction = { [weak self] in
+            guard let self else { return }
+            let selected = self.apps.filter { self.config.proxyBridgeAppPaths.contains($0.path) }
+            guard let data = try? ProxyBridgeController.buildProfileData(config: self.config, selectedApps: selected) else {
+                self.showToast(.error, "生成 .pbprofile 失败，请检查代理地址格式")
+                return
+            }
+
+            let panel = NSSavePanel()
+            panel.title = "导出 ProxyBridge 配置文件"
+            panel.nameFieldStringValue = "ProxyLauncher-Clash.pbprofile"
+            panel.canCreateDirectories = true
+            NSApp.activate(ignoringOtherApps: true)
+            if panel.runModal() == .OK, let url = panel.url {
+                do {
+                    try data.write(to: url, options: .atomic)
+                    self.showToast(.success, "已导出配置到 \(url.lastPathComponent)")
+                } catch {
+                    self.showToast(.error, "导出失败：\(error.localizedDescription)")
+                }
+            }
+        }
+
+        if let runner = onRunModalPanel {
+            runner(saveAction)
+        } else {
+            saveAction()
+        }
+    }
+
+    // MARK: - 常用记忆 & 单应用配置
+
+    func usageRecord(for path: String) -> AppUsageRecord {
+        config.usageHistory[path] ?? AppUsageRecord()
+    }
+
+    func recordUsage(for path: String) {
+        var rec = config.usageHistory[path] ?? AppUsageRecord()
+        rec.launchCount += 1
+        rec.lastLaunchedAt = Date().timeIntervalSince1970
+        config.usageHistory[path] = rec
+        saveConfig()
+    }
+
+    func clearUsage(for entry: AppEntry) {
+        config.usageHistory.removeValue(forKey: entry.path)
+        saveConfig()
+        showToast(.info, "已移除「\(entry.name)」的常用记录")
+    }
+
+    func clearAllUsage() {
+        config.usageHistory.removeAll()
+        saveConfig()
+        showToast(.info, "已清空全部常用记忆记录")
+    }
+
+    func perAppConfig(for path: String) -> PerAppConfig {
+        config.perAppConfigs[path] ?? PerAppConfig()
+    }
+
+    func updatePerAppConfig(_ perApp: PerAppConfig, for path: String) {
+        if perApp.isCustomized {
+            config.perAppConfigs[path] = perApp
+        } else {
+            config.perAppConfigs.removeValue(forKey: path)
+        }
+        saveConfig()
+        if config.proxyBridgeAppPaths.contains(path) && config.proxyBridgeEnabled {
+            scheduleProxyBridgeReload()
+        }
+    }
+
+    func togglePin(for entry: AppEntry) {
+        if let idx = config.pinnedPaths.firstIndex(of: entry.path) {
+            config.pinnedPaths.remove(at: idx)
+        } else {
+            config.pinnedPaths.append(entry.path)
+        }
+        saveConfig()
+        refreshApps()
+    }
+
+    func removeCustomApp(_ entry: AppEntry) {
+        let wasPBSelected = config.proxyBridgeAppPaths.contains(entry.path)
+        config.customAppPaths.removeAll { $0 == entry.path }
+        config.pinnedPaths.removeAll { $0 == entry.path }
+        config.proxyBridgeAppPaths.removeAll { $0 == entry.path }
+        config.perAppConfigs.removeValue(forKey: entry.path)
+        config.usageHistory.removeValue(forKey: entry.path)
+        saveConfig()
+        if case let .appDetail(p) = activeScreen, p == entry.path {
+            activeScreen = .apps
+        }
+        refreshApps()
+        if wasPBSelected && config.proxyBridgeEnabled {
+            scheduleProxyBridgeReload()
+        }
+        showToast(.info, "已从列表移除 \(entry.name)")
+    }
+
+    func pickCustomApp() {
+        let openPanelAction = { [weak self] in
+            guard let self else { return }
+            let panel = NSOpenPanel()
+            panel.title = "选择要添加的应用程序 (.app)"
+            panel.prompt = "添加"
+            panel.allowedContentTypes = [.applicationBundle]
+            panel.allowsMultipleSelection = true
+            panel.canChooseDirectories = false
+            panel.canChooseFiles = true
+            panel.directoryURL = URL(fileURLWithPath: "/Applications")
+
+            NSApp.activate(ignoringOtherApps: true)
+            if panel.runModal() == .OK {
+                var addedCount = 0
+                for url in panel.urls {
+                    let std = url.standardizedFileURL.path
+                    guard std.hasSuffix(".app") else { continue }
+                    if !self.config.customAppPaths.contains(std) {
+                        self.config.customAppPaths.append(std)
+                    }
+                    if !self.config.managedAppPaths.contains(std) {
+                        self.config.managedAppPaths.append(std)
+                    }
+                    if self.isProxyBridgeInstalled && !self.config.proxyBridgeAppPaths.contains(std) {
+                        self.config.proxyBridgeAppPaths.append(std)
+                    }
+                    addedCount += 1
+                }
+                if addedCount > 0 {
+                    self.saveConfig()
+                    self.refreshApps()
+                    if self.isProxyBridgeInstalled && self.config.proxyBridgeEnabled {
+                        self.scheduleProxyBridgeReload()
+                    }
+                    self.activeScreen = .apps
+                    self.showToast(.success, "已添加 \(addedCount) 个应用")
+                }
+            }
+        }
+
+        if let runner = onRunModalPanel {
+            runner(openPanelAction)
+        } else {
+            openPanelAction()
+        }
+    }
+
+    func saveConfig() {
+        store.save(config)
+    }
+
+    func updateLaunchAtLogin(_ enabled: Bool) {
+        switch LaunchAtLoginManager.setEnabled(enabled) {
+        case .success:
+            launchAtLogin = enabled
+            showToast(.success, enabled ? "已开启开机自动启动" : "已关闭开机自动启动")
+        case let .failure(err):
+            launchAtLogin = LaunchAtLoginManager.isEnabled
+            showToast(.error, "设置开机启动失败：\(err.localizedDescription)")
+        }
+    }
+
+    // MARK: - 应用启动 / 重启
+
+    /// 点击图标/名称时直接打开或切换到前台（已开启 ProxyBridge 时自动走系统级代理）
+    func activateOrOpenApp(_ entry: AppEntry) {
+        let running = AppLauncher.runningApps(matching: entry)
+        if let app = running.first {
+            app.activate(options: [.activateIgnoringOtherApps])
+            return
+        }
+
+        // 未运行：若 ProxyBridge 总开关开启且该应用已勾选，直接正常打开即可由系统扩展接管；
+        // 若 ProxyBridge 未启用，则走环境变量代理启动兜底
+        if isProxyBridgeInstalled && config.proxyBridgeEnabled {
+            let url = URL(fileURLWithPath: entry.path)
+            let cfg = NSWorkspace.OpenConfiguration()
+            cfg.activates = true
+            NSWorkspace.shared.openApplication(at: url, configuration: cfg) { [weak self] _, error in
+                Task { @MainActor in
+                    guard let self else { return }
+                    if let error {
+                        self.showToast(.error, "打开失败：\(error.localizedDescription)")
+                    } else {
+                        self.recordUsage(for: entry.path)
+                        self.syncRunningStates()
+                    }
+                }
+            }
+        } else {
+            requestProxyLaunch(entry, restartIfRunning: false)
+        }
+    }
+
+    /// 在 ProxyBridge 模式下重启/打开目标应用（让已开启的软件立刻使用新规则建立连接）
+    func openOrRestartApp(_ entry: AppEntry) {
+        Task {
+            // 如果该应用没开 ProxyBridge 分流或者 ProxyBridge 引擎未启用，走环境变量代理启动
+            let useEnvProxy = !(isProxyBridgeInstalled && config.proxyBridgeEnabled && entry.isProxyBridgeSelected)
+            if useEnvProxy {
+                requestProxyLaunch(entry, restartIfRunning: true)
+            } else {
+                await executeLaunch(entry, useProxy: false, restartIfRunning: entry.isRunning)
+            }
+        }
+    }
+
+    func requestProxyLaunch(_ entry: AppEntry, restartIfRunning: Bool = true) {
+        Task {
+            let perApp = perAppConfig(for: entry.path)
+            let effectiveProxy = perApp.customProxyURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                ? config.proxyURL
+                : perApp.customProxyURL
+
+            if config.warnWhenProxyOffline {
+                let probe = await ProxyProbe.check(rawURL: effectiveProxy)
+                if effectiveProxy == config.proxyURL {
+                    proxyStatus = probe
+                    onProxyStatusChanged?(probe)
+                }
+                if !probe.isOnline {
+                    pendingAlert = PendingActionAlert(
+                        reason: .proxyOffline(entry, restartIfRunning: restartIfRunning)
+                    )
+                    return
+                }
+            }
+
+            await executeLaunch(entry, useProxy: true, restartIfRunning: restartIfRunning, forceQuit: false)
+        }
+    }
+
+    func executeLaunch(
+        _ entry: AppEntry,
+        useProxy: Bool,
+        restartIfRunning: Bool,
+        forceQuit: Bool = false
+    ) async {
+        busyAppPath = entry.path
+        defer { busyAppPath = nil }
+
+        let perApp = perAppConfig(for: entry.path)
+        let wasRunning = entry.isRunning
+        let result = await AppLauncher.launch(
+            entry: entry,
+            useProxy: useProxy,
+            globalConfig: config,
+            perApp: perApp,
+            restartIfRunning: restartIfRunning,
+            forceQuit: forceQuit
+        )
+
+        switch result {
+        case .launched:
+            recordUsage(for: entry.path)
+            if useProxy {
+                proxiedPaths.insert(entry.path)
+                let verb = (restartIfRunning && wasRunning) ? "代理重启" : "代理启动"
+                showToast(.success, "已\(verb) \(entry.name)")
+            } else {
+                proxiedPaths.remove(entry.path)
+                let isPB = isProxyBridgeInstalled && config.proxyBridgeEnabled && entry.isProxyBridgeSelected
+                let verb = (restartIfRunning && wasRunning) ? "重启" : "打开"
+                showToast(
+                    isPB ? .success : .info,
+                    isPB ? "已\(verb) \(entry.name)（由 ProxyBridge 接管代理）" : "已直连\(verb) \(entry.name)"
+                )
+            }
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            syncRunningStates()
+
+        case .timeoutWaitingForQuit:
+            pendingAlert = PendingActionAlert(reason: .quitTimedOut(entry, useProxy: useProxy))
+
+        case let .failed(msg):
+            showToast(.error, "启动 \(entry.name) 失败：\(msg)")
+        }
+    }
+
+    func quitOnly(_ entry: AppEntry) {
+        Task {
+            busyAppPath = entry.path
+            defer { busyAppPath = nil }
+            let exited = await AppLauncher.quitApp(entry, force: false)
+            if exited {
+                proxiedPaths.remove(entry.path)
+                syncRunningStates()
+                showToast(.info, "已退出 \(entry.name)")
+            } else {
+                showToast(.warning, "\(entry.name) 未响应退出，请检查是否有未保存内容")
+            }
+        }
+    }
+
+    func revealInFinder(_ entry: AppEntry) {
+        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: entry.path)])
+    }
+
+    func showToast(_ kind: ToastMessage.Kind, _ text: String) {
+        toastTask?.cancel()
+        let msg = ToastMessage(kind: kind, text: text)
+        toast = msg
+        toastTask = Task {
+            try? await Task.sleep(nanoseconds: 3_800_000_000)
+            if !Task.isCancelled && self.toast?.id == msg.id {
+                self.toast = nil
+            }
+        }
+    }
+}
