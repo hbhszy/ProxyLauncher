@@ -59,7 +59,11 @@ namespace ProxyLauncher
                 if (e.Key == Key.Escape)
                 {
                     e.Handled = true;
-                    if (_vm.ActiveScreen.Kind != ActiveScreenKind.Apps)
+                    if (_vm.ActiveScreen.Kind == ActiveScreenKind.Logs)
+                    {
+                        _vm.NavigateTo(ActiveScreen.Settings());
+                    }
+                    else if (_vm.ActiveScreen.Kind != ActiveScreenKind.Apps)
                     {
                         _vm.NavigateTo(ActiveScreen.Apps());
                     }

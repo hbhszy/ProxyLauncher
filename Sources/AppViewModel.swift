@@ -16,6 +16,7 @@ struct PendingActionAlert: Identifiable {
     enum Reason {
         case proxyOffline(AppEntry, restartIfRunning: Bool)
         case quitTimedOut(AppEntry, useProxy: Bool)
+        case quitOnlyTimedOut(AppEntry)
     }
 
     let id = UUID()
@@ -75,8 +76,10 @@ final class AppViewModel: ObservableObject {
             return NSSize(width: 348, height: 420)
         case .logs:
             return NSSize(width: 320, height: 380)
-        case .settings, .appDetail:
-            return NSSize(width: 312, height: 340)
+        case .settings:
+            return NSSize(width: 316, height: isProxyBridgeInstalled ? 348 : 368)
+        case .appDetail:
+            return NSSize(width: 316, height: isProxyBridgeInstalled ? 356 : 230)
         }
     }
 
@@ -437,6 +440,29 @@ final class AppViewModel: ObservableObject {
         pbLogs.removeAll()
     }
 
+    func openProxyBridgeDownloadPage() {
+        if let url = URL(string: "https://github.com/InterceptSuite/ProxyBridge/releases") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    func recheckProxyBridgeInstallation() {
+        if ProxyBridgeController.isInstalled {
+            pbState = .stopped
+            notifyPreferredSize()
+            if config.proxyBridgeEnabled {
+                Task {
+                    await applyProxyBridgeNow()
+                }
+            }
+            showToast(.success, "已检测到 ProxyBridge")
+        } else {
+            pbState = .notInstalled
+            notifyPreferredSize()
+            showToast(.warning, "仍未检测到 /Applications/ProxyBridge.app")
+        }
+    }
+
     func exportPBProfile() {
         let saveAction = { [weak self] in
             guard let self else { return }
@@ -718,17 +744,19 @@ final class AppViewModel: ObservableObject {
         }
     }
 
-    func quitOnly(_ entry: AppEntry) {
+    func quitOnly(_ entry: AppEntry, force: Bool = false) {
         Task {
             busyAppPath = entry.path
             defer { busyAppPath = nil }
-            let exited = await AppLauncher.quitApp(entry, force: false)
+            let exited = await AppLauncher.quitApp(entry, force: force)
             if exited {
                 proxiedPaths.remove(entry.path)
                 syncRunningStates()
-                showToast(.info, "已退出 \(entry.name)")
+                showToast(.info, force ? "已强制退出 \(entry.name)" : "已退出 \(entry.name)")
+            } else if !force {
+                pendingAlert = PendingActionAlert(reason: .quitOnlyTimedOut(entry))
             } else {
-                showToast(.warning, "\(entry.name) 未响应退出，请检查是否有未保存内容")
+                showToast(.error, "强制退出 \(entry.name) 失败")
             }
         }
     }

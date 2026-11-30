@@ -7,6 +7,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var popover: NSPopover!
     private var viewModel: AppViewModel!
     private var eventMonitor: Any?
+    private var keyMonitor: Any?
     private var sigtermSource: DispatchSourceSignal?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -144,6 +145,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 }
             }
         }
+
+        if keyMonitor == nil {
+            keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+                guard let self, self.popover.isShown, event.keyCode == 53 else {
+                    return event
+                }
+                switch self.viewModel.activeScreen {
+                case .apps:
+                    return event
+                case .logs:
+                    self.viewModel.activeScreen = .settings
+                    return nil
+                default:
+                    self.viewModel.activeScreen = .apps
+                    return nil
+                }
+            }
+        }
     }
 
     private func closePopover() {
@@ -155,6 +174,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         if let monitor = eventMonitor {
             NSEvent.removeMonitor(monitor)
             eventMonitor = nil
+        }
+        if let monitor = keyMonitor {
+            NSEvent.removeMonitor(monitor)
+            keyMonitor = nil
         }
     }
 

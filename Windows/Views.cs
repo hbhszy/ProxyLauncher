@@ -168,6 +168,73 @@ namespace ProxyLauncher
             return VectorIcon("M12,3 L22,20 L2,20 Z M12,9 L12,14 M12,17 L12,17.2", size, brush, true, 1.8);
         }
 
+        public static UIElement PauseCircleGlyph(double size, Brush brush)
+        {
+            return VectorIcon("M12,2 A10,10 0 1,0 12,22 A10,10 0 1,0 12,2 Z M9.5,8.5 L9.5,15.5 M14.5,8.5 L14.5,15.5", size, brush, true, 1.8);
+        }
+
+        public static UIElement ShieldCheckGlyph(double size, Brush brush)
+        {
+            return VectorIcon("M12,2.5 L19.5,5.5 L19.5,11.5 C19.5,16.5 16.2,20.2 12,21.5 C7.8,20.2 4.5,16.5 4.5,11.5 L4.5,5.5 Z M8.8,12.2 L11.1,14.5 L15.5,9.8", size, brush, true, 1.8);
+        }
+
+        public static UIElement RefreshGlyph(double size, Brush brush)
+        {
+            return VectorIcon("M20,12 A8,8 0 1,1 17.5,6.2 M20,4 L20,8.5 L15.5,8.5", size, brush, true, 1.8);
+        }
+
+        public static UIElement CloseCircleGlyph(double size, Brush brush)
+        {
+            return VectorIcon("M12,2 A10,10 0 1,0 12,22 A10,10 0 1,0 12,2 Z M9,9 L15,15 M15,9 L9,15", size, brush, true, 1.8);
+        }
+
+        public static UIElement PlayGlyph(double size, Brush brush)
+        {
+            return VectorIcon("M7,5 L19,12 L7,19 Z", size, brush, true, 1.8);
+        }
+
+        public static UIElement FolderGlyph(double size, Brush brush)
+        {
+            return VectorIcon("M3,6.5 C3,5.4 3.9,4.5 5,4.5 L9.5,4.5 L11.5,7 L19,7 C20.1,7 21,7.9 21,9 L21,17.5 C21,18.6 20.1,19.5 19,19.5 L5,19.5 C3.9,19.5 3,18.6 3,17.5 Z", size, brush, true, 1.7);
+        }
+
+        public static UIElement SlidersGlyph(double size, Brush brush)
+        {
+            return VectorIcon("M4,7 L20,7 M4,12 L20,12 M4,17 L20,17 M9,4.5 L9,9.5 M15,9.5 L15,14.5 M11,14.5 L11,19.5", size, brush, true, 1.8);
+        }
+
+        public static UIElement TrashGlyph(double size, Brush brush)
+        {
+            return VectorIcon("M4,6.5 L20,6.5 M9.5,6.5 L9.5,4.2 L14.5,4.2 L14.5,6.5 M6.5,6.5 L7.4,19.5 C7.5,20.3 8.1,21 9,21 L15,21 C15.9,21 16.5,20.3 16.6,19.5 L17.5,6.5 M10,10.5 L10,17 M14,10.5 L14,17", size, brush, true, 1.7);
+        }
+
+        public static StackPanel CreateMenuItemHeader(UIElement icon, string text, Brush foreground)
+        {
+            StackPanel sp = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            Grid iconHost = new Grid
+            {
+                Width = 15,
+                Height = 15,
+                Margin = new Thickness(0, 0, 8, 0),
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            iconHost.Children.Add(icon);
+            sp.Children.Add(iconHost);
+            sp.Children.Add(new TextBlock
+            {
+                Text = text,
+                FontFamily = UiFont,
+                FontSize = 12,
+                Foreground = foreground,
+                VerticalAlignment = VerticalAlignment.Center
+            });
+            return sp;
+        }
+
         public static Border CreateClickableButton(
             UIElement content,
             ThemePalette pal,
@@ -1220,14 +1287,23 @@ namespace ProxyLauncher
 
             if (_vm.IsProxyBridgeInstalled)
             {
-                MenuItem togglePb = new MenuItem { Header = entry.IsProxyBridgeSelected ? "暂停代理" : "开启代理" };
+                UIElement pbIcon = entry.IsProxyBridgeSelected
+                    ? UIFactory.PauseCircleGlyph(13, _palette.PrimaryText)
+                    : UIFactory.ShieldCheckGlyph(13, _palette.PrimaryText);
+                MenuItem togglePb = new MenuItem
+                {
+                    Header = UIFactory.CreateMenuItemHeader(pbIcon, entry.IsProxyBridgeSelected ? "暂停代理" : "开启代理", _palette.PrimaryText)
+                };
                 togglePb.Click += delegate(object s, RoutedEventArgs e) { _vm.SetProxyBridgeSelected(!entry.IsProxyBridgeSelected, entry); };
                 menu.Items.Add(togglePb);
             }
 
             if (!_vm.IsProxyBridgeInstalled || !_vm.Config.ProxyBridgeEnabled || !_vm.IsAdmin)
             {
-                MenuItem envLaunch = new MenuItem { Header = "环境变量代理启动" };
+                MenuItem envLaunch = new MenuItem
+                {
+                    Header = UIFactory.CreateMenuItemHeader(UIFactory.GlobeGlyph(13, _palette.PrimaryText), "环境变量代理启动", _palette.PrimaryText)
+                };
                 envLaunch.Click += delegate(object s, RoutedEventArgs e) { _vm.RequestProxyLaunch(entry, entry.IsRunning); };
                 menu.Items.Add(envLaunch);
             }
@@ -1236,32 +1312,51 @@ namespace ProxyLauncher
 
             if (entry.IsRunning)
             {
-                MenuItem restart = new MenuItem { Header = "重启应用" };
+                MenuItem restart = new MenuItem
+                {
+                    Header = UIFactory.CreateMenuItemHeader(UIFactory.RefreshGlyph(13, _palette.PrimaryText), "重启应用", _palette.PrimaryText)
+                };
                 restart.Click += delegate(object s, RoutedEventArgs e) { _vm.OpenOrRestartApp(entry); };
                 menu.Items.Add(restart);
 
-                MenuItem quit = new MenuItem { Header = "退出应用" };
+                MenuItem quit = new MenuItem
+                {
+                    Header = UIFactory.CreateMenuItemHeader(UIFactory.CloseCircleGlyph(13, _palette.PrimaryText), "退出应用", _palette.PrimaryText)
+                };
                 quit.Click += delegate(object s, RoutedEventArgs e) { _vm.QuitOnly(entry); };
                 menu.Items.Add(quit);
             }
             else
             {
-                MenuItem open = new MenuItem { Header = "打开应用" };
+                MenuItem open = new MenuItem
+                {
+                    Header = UIFactory.CreateMenuItemHeader(UIFactory.PlayGlyph(12, _palette.PrimaryText), "打开应用", _palette.PrimaryText)
+                };
                 open.Click += delegate(object s, RoutedEventArgs e) { _vm.ActivateOrOpenApp(entry); };
                 menu.Items.Add(open);
             }
 
-            MenuItem reveal = new MenuItem { Header = "打开所在文件夹" };
+            MenuItem reveal = new MenuItem
+            {
+                Header = UIFactory.CreateMenuItemHeader(UIFactory.FolderGlyph(13, _palette.PrimaryText), "打开所在文件夹", _palette.PrimaryText)
+            };
             reveal.Click += delegate(object s, RoutedEventArgs e) { _vm.RevealInExplorer(entry); };
             menu.Items.Add(reveal);
 
-            MenuItem detail = new MenuItem { Header = "配置规则..." };
+            MenuItem detail = new MenuItem
+            {
+                Header = UIFactory.CreateMenuItemHeader(UIFactory.SlidersGlyph(13, _palette.PrimaryText), "配置规则...", _palette.PrimaryText)
+            };
             detail.Click += delegate(object s, RoutedEventArgs e) { _vm.NavigateTo(ActiveScreen.AppDetail(entry.Path)); };
             menu.Items.Add(detail);
 
             menu.Items.Add(new Separator());
 
-            MenuItem remove = new MenuItem { Header = "移出列表", Foreground = _palette.Red };
+            MenuItem remove = new MenuItem
+            {
+                Header = UIFactory.CreateMenuItemHeader(UIFactory.TrashGlyph(13, _palette.Red), "移出列表", _palette.Red),
+                Foreground = _palette.Red
+            };
             remove.Click += delegate(object s, RoutedEventArgs e) { _vm.RemoveManagedApp(entry); };
             menu.Items.Add(remove);
 

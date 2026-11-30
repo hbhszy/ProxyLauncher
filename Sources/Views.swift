@@ -273,62 +273,77 @@ private struct AppGridTile: View {
         .buttonStyle(.plain)
         .onHover { isHovered = $0 }
         .help(tooltipText)
-        .contextMenu {
-            if vm.isProxyBridgeInstalled {
-                Button {
+        .overlay(
+            AppTileContextMenuOverlay {
+                buildContextMenu()
+            }
+        )
+    }
+
+    private func buildContextMenu() -> NSMenu {
+        let menu = NSMenu()
+
+        if vm.isProxyBridgeInstalled {
+            menu.addItem(
+                ActionMenuItem(
+                    title: entry.isProxyBridgeSelected ? "暂停代理" : "开启代理",
+                    systemImage: entry.isProxyBridgeSelected ? "pause.circle" : "checkmark.shield"
+                ) {
                     vm.setProxyBridgeSelected(!entry.isProxyBridgeSelected, for: entry)
-                } label: {
-                    Label(
-                        entry.isProxyBridgeSelected ? "暂停代理" : "开启代理",
-                        systemImage: entry.isProxyBridgeSelected ? "pause.circle" : "checkmark.shield"
-                    )
                 }
-            }
-
-            if !vm.isProxyBridgeInstalled || !vm.config.proxyBridgeEnabled {
-                Button {
-                    vm.requestProxyLaunch(entry, restartIfRunning: entry.isRunning)
-                } label: {
-                    Label("环境变量代理启动", systemImage: "network")
-                }
-            }
-
-            Divider()
-
-            if entry.isRunning {
-                Button {
-                    vm.openOrRestartApp(entry)
-                } label: {
-                    Label("重启应用", systemImage: "arrow.clockwise")
-                }
-
-                Button {
-                    vm.quitOnly(entry)
-                } label: {
-                    Label("退出应用", systemImage: "xmark.circle")
-                }
-            } else {
-                Button {
-                    vm.activateOrOpenApp(entry)
-                } label: {
-                    Label("打开应用", systemImage: "play")
-                }
-            }
-
-            Button {
-                vm.activeScreen = .appDetail(entry.path)
-            } label: {
-                Label("配置规则...", systemImage: "slider.horizontal.3")
-            }
-
-            Divider()
-
-            Button(role: .destructive) {
-                vm.removeManagedApp(entry)
-            } label: {
-                Label("移出列表", systemImage: "trash")
-            }
+            )
         }
+
+        if !vm.isProxyBridgeInstalled || !vm.config.proxyBridgeEnabled {
+            menu.addItem(
+                ActionMenuItem(title: "环境变量代理启动", systemImage: "network") {
+                    vm.requestProxyLaunch(entry, restartIfRunning: entry.isRunning)
+                }
+            )
+        }
+
+        menu.addItem(.separator())
+
+        if entry.isRunning {
+            menu.addItem(
+                ActionMenuItem(title: "重启应用", systemImage: "arrow.clockwise") {
+                    vm.openOrRestartApp(entry)
+                }
+            )
+            menu.addItem(
+                ActionMenuItem(title: "退出应用", systemImage: "xmark.circle") {
+                    vm.quitOnly(entry)
+                }
+            )
+        } else {
+            menu.addItem(
+                ActionMenuItem(title: "打开应用", systemImage: "play") {
+                    vm.activateOrOpenApp(entry)
+                }
+            )
+        }
+
+        menu.addItem(
+            ActionMenuItem(title: "在访达中显示", systemImage: "folder") {
+                vm.revealInFinder(entry)
+            }
+        )
+
+        menu.addItem(
+            ActionMenuItem(title: "配置规则...", systemImage: "slider.horizontal.3") {
+                vm.activeScreen = .appDetail(entry.path)
+            }
+        )
+
+        menu.addItem(.separator())
+
+        menu.addItem(
+            ActionMenuItem(title: "移出列表", systemImage: "trash", isDestructive: true) {
+                vm.removeManagedApp(entry)
+            }
+        )
+
+        return menu
     }
 
     private var badgeFillColor: Color {
@@ -345,7 +360,7 @@ private struct AppGridTile: View {
     private var tooltipText: String {
         let runningText = entry.isRunning ? "运行中" : "未运行"
         let state = isProxyActive ? "已走代理" : (isProxyOn ? "引擎已暂停" : "当前直连")
-        return "\(entry.name)（\(runningText) · \(state)）"
+        return "\(entry.name)（\(runningText) · \(state)）\n左键启动/切换，右键管理代理"
     }
 }
 
@@ -472,10 +487,12 @@ private struct AddAppsView: View {
 
             ScrollView {
                 if candidates.isEmpty {
-                    Text("未找到可添加的应用")
+                    Text("未找到可添加的应用，可点右上角「浏览...」手动选择 .app")
                         .font(.system(size: 12))
                         .foregroundColor(.secondary)
+                        .multilineTextAlignment(.center)
                         .frame(maxWidth: .infinity)
+                        .padding(.horizontal, 24)
                         .padding(.vertical, 60)
                 } else {
                     LazyVGrid(columns: columns, spacing: 8) {
@@ -534,7 +551,7 @@ private struct AddCandidateTile: View {
         }
         .buttonStyle(.plain)
         .onHover { isHovered = $0 }
-        .help("点击添加并开启「\(entry.name)」的系统级代理")
+        .help("点击添加「\(entry.name)」\n\(entry.path)")
     }
 }
 
@@ -568,12 +585,27 @@ private struct PendingAlertBanner: View {
                 }
 
             case let .quitTimedOut(entry, useProxy):
-                Text("「\(entry.name)」未响应退出。")
+                Text("「\(entry.name)」窗口未关闭，可能有未保存内容。")
                     .font(.system(size: 12))
                 HStack(spacing: 8) {
-                    Button("强制重启") {
+                    Button("强制重启", role: .destructive) {
                         vm.pendingAlert = nil
                         Task { await vm.executeLaunch(entry, useProxy: useProxy, restartIfRunning: true, forceQuit: true) }
+                    }
+                    .controlSize(.small)
+                    Spacer()
+                    Button("取消") { vm.pendingAlert = nil }
+                        .controlSize(.small)
+                        .buttonStyle(.borderless)
+                }
+
+            case let .quitOnlyTimedOut(entry):
+                Text("「\(entry.name)」窗口未关闭，可能有未保存内容。")
+                    .font(.system(size: 12))
+                HStack(spacing: 8) {
+                    Button("强制退出", role: .destructive) {
+                        vm.pendingAlert = nil
+                        vm.quitOnly(entry, force: true)
                     }
                     .controlSize(.small)
                     Spacer()
@@ -702,6 +734,7 @@ private struct GlobalSettingsView: View {
     @State private var proxyURL: String = ""
     @State private var pbProxyType: ProxyBridgeProxyType = .socks5
     @State private var pbEnableDNS: Bool = true
+    @State private var isLoaded: Bool = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -722,11 +755,8 @@ private struct GlobalSettingsView: View {
                     .font(.system(size: 13.5, weight: .semibold))
                 Spacer()
 
-                Button("完成") {
-                    saveAndClose()
-                }
-                .controlSize(.small)
-                .buttonStyle(.borderedProminent)
+                Color.clear
+                    .frame(width: 44, height: 1)
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 10)
@@ -741,6 +771,9 @@ private struct GlobalSettingsView: View {
                         TextField("http://127.0.0.1:7897", text: $proxyURL)
                             .textFieldStyle(.roundedBorder)
                             .font(.system(size: 12.5, design: .monospaced))
+                            .onSubmit {
+                                saveAndClose()
+                            }
 
                         HStack(spacing: 6) {
                             presetButton("Clash Verge :7897", value: "http://127.0.0.1:7897")
@@ -767,6 +800,39 @@ private struct GlobalSettingsView: View {
                             Toggle("远程 DNS 解析（遇公司 VPN 冲突可关）", isOn: $pbEnableDNS)
                                 .font(.system(size: 12))
                         }
+                    } else {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("未检测到 ProxyBridge（当前使用环境变量模式）")
+                                .font(.system(size: 11.5, weight: .semibold))
+                            Text("安装 macOS 版 ProxyBridge 后可按进程透明接管任意桌面软件流量，免开 Clash TUN。")
+                                .font(.system(size: 11))
+                                .foregroundColor(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                            HStack(spacing: 6) {
+                                Button("下载 ProxyBridge") {
+                                    vm.openProxyBridgeDownloadPage()
+                                }
+                                .controlSize(.small)
+                                .buttonStyle(.borderedProminent)
+
+                                Button("重新检测") {
+                                    vm.recheckProxyBridgeInstallation()
+                                }
+                                .controlSize(.small)
+                                .buttonStyle(.bordered)
+                            }
+                            .padding(.top, 2)
+                        }
+                        .padding(10)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(
+                            RoundedRectangle(cornerRadius: 8)
+                                .fill(Color.primary.opacity(0.04))
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 8)
+                                .stroke(Color.primary.opacity(0.08), lineWidth: 1)
+                        )
                     }
 
                     Toggle(
@@ -819,12 +885,23 @@ private struct GlobalSettingsView: View {
             proxyURL = vm.config.proxyURL
             pbProxyType = vm.config.proxyBridgeProxyType
             pbEnableDNS = vm.config.proxyBridgeEnableDNS
+            isLoaded = true
+        }
+        .onChange(of: pbProxyType) { _ in
+            if isLoaded { saveOnly() }
+        }
+        .onChange(of: pbEnableDNS) { _ in
+            if isLoaded { saveOnly() }
+        }
+        .onDisappear {
+            if isLoaded { saveOnly() }
         }
     }
 
     private func presetButton(_ title: String, value: String) -> some View {
         Button(title) {
             proxyURL = value
+            saveOnly()
         }
         .controlSize(.mini)
         .buttonStyle(.bordered)
@@ -835,23 +912,30 @@ private struct GlobalSettingsView: View {
         let oldType = vm.config.proxyBridgeProxyType
         let oldDNS = vm.config.proxyBridgeEnableDNS
 
-        vm.config.proxyURL = ProxyURLParser.normalize(proxyURL).isEmpty
+        let nextURL = ProxyURLParser.normalize(proxyURL).isEmpty
             ? "http://127.0.0.1:7897"
             : ProxyURLParser.normalize(proxyURL)
+        guard oldURL != nextURL || oldType != pbProxyType || oldDNS != pbEnableDNS else {
+            return
+        }
+
+        vm.config.proxyURL = nextURL
         vm.config.proxyBridgeProxyType = pbProxyType
         vm.config.proxyBridgeEnableDNS = pbEnableDNS
         vm.saveConfig()
 
-        if vm.config.proxyBridgeEnabled
-            && (oldURL != vm.config.proxyURL || oldType != pbProxyType || oldDNS != pbEnableDNS) {
+        if vm.config.proxyBridgeEnabled {
             vm.scheduleProxyBridgeReload()
         }
     }
 
     private func saveAndClose() {
+        let prevURL = vm.config.proxyURL
         saveOnly()
         vm.activeScreen = .apps
-        vm.showToast(.success, "设置已保存")
+        if prevURL != vm.config.proxyURL {
+            vm.showToast(.success, "代理地址已更新")
+        }
         Task { await vm.checkProxy() }
     }
 }
@@ -863,6 +947,7 @@ private struct AppDetailView: View {
     let entry: AppEntry
 
     @State private var perApp: PerAppConfig = PerAppConfig()
+    @State private var isLoaded: Bool = false
 
     private var previewPatterns: String {
         ProxyBridgeController.autoProcessPatterns(for: entry, extra: perApp.pbExtraPatterns)
@@ -889,13 +974,8 @@ private struct AppDetailView: View {
                     .lineLimit(1)
                 Spacer()
 
-                Button("完成") {
-                    save()
-                    vm.activeScreen = .apps
-                    vm.showToast(.success, "已保存配置")
-                }
-                .controlSize(.small)
-                .buttonStyle(.borderedProminent)
+                Color.clear
+                    .frame(width: 44, height: 1)
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 10)
@@ -923,6 +1003,10 @@ private struct AppDetailView: View {
                             TextField("例如：helper_bin", text: $perApp.pbExtraPatterns)
                                 .textFieldStyle(.roundedBorder)
                                 .font(.system(size: 11.5, design: .monospaced))
+                                .onSubmit {
+                                    save()
+                                    vm.activeScreen = .apps
+                                }
                         }
 
                         VStack(alignment: .leading, spacing: 4) {
@@ -948,6 +1032,10 @@ private struct AppDetailView: View {
                         TextField(vm.config.proxyURL, text: $perApp.customProxyURL)
                             .textFieldStyle(.roundedBorder)
                             .font(.system(size: 12, design: .monospaced))
+                            .onSubmit {
+                                save()
+                                vm.activeScreen = .apps
+                            }
                     }
 
                     Divider()
@@ -963,6 +1051,7 @@ private struct AppDetailView: View {
                         Spacer()
 
                         Button(role: .destructive) {
+                            isLoaded = false
                             vm.removeManagedApp(entry)
                         } label: {
                             Text("移出列表")
@@ -976,10 +1065,109 @@ private struct AppDetailView: View {
         }
         .onAppear {
             perApp = vm.perAppConfig(for: entry.path)
+            isLoaded = true
+        }
+        .onChange(of: perApp.pbProtocol) { _ in
+            if isLoaded { save() }
+        }
+        .onDisappear {
+            if isLoaded { save() }
         }
     }
 
     private func save() {
+        guard vm.perAppConfig(for: entry.path) != perApp else { return }
         vm.updatePerAppConfig(perApp, for: entry.path)
+    }
+}
+
+// MARK: - AppKit NSMenu 右键菜单支持（显示 SF Symbols 图标）
+
+private final class ActionMenuItem: NSMenuItem {
+    private let handler: () -> Void
+
+    init(title: String, systemImage: String, isDestructive: Bool = false, handler: @escaping () -> Void) {
+        self.handler = handler
+        super.init(title: title, action: #selector(invoke), keyEquivalent: "")
+        self.target = self
+
+        let sizeConfig = NSImage.SymbolConfiguration(pointSize: 13, weight: .regular)
+        if isDestructive {
+            let colorConfig = NSImage.SymbolConfiguration(paletteColors: [.systemRed])
+            if let img = NSImage(systemSymbolName: systemImage, accessibilityDescription: title)?
+                .withSymbolConfiguration(sizeConfig.applying(colorConfig)) {
+                img.isTemplate = false
+                self.image = img
+            }
+            self.attributedTitle = NSAttributedString(
+                string: title,
+                attributes: [
+                    .foregroundColor: NSColor.systemRed,
+                    .font: NSFont.menuFont(ofSize: 0)
+                ]
+            )
+        } else if let img = NSImage(systemSymbolName: systemImage, accessibilityDescription: title)?
+            .withSymbolConfiguration(sizeConfig) {
+            img.isTemplate = true
+            self.image = img
+        }
+
+        // macOS 27+ 默认将菜单图标可见性设为 automatic（会隐藏图标），显式设为 .visible (1)
+        // 使用 responds(to:) 兼容旧版 macOS SDK 编译
+        if self.responds(to: Selector(("setPreferredImageVisibility:"))) {
+            self.setValue(1, forKey: "preferredImageVisibility")
+        }
+    }
+
+    @available(*, unavailable)
+    required init(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    @objc private func invoke() {
+        handler()
+    }
+}
+
+private struct AppTileContextMenuOverlay: NSViewRepresentable {
+    let menuBuilder: () -> NSMenu
+
+    func makeNSView(context: Context) -> ContextMenuNSView {
+        let view = ContextMenuNSView()
+        view.menuBuilder = menuBuilder
+        return view
+    }
+
+    func updateNSView(_ nsView: ContextMenuNSView, context: Context) {
+        nsView.menuBuilder = menuBuilder
+    }
+}
+
+private final class ContextMenuNSView: NSView {
+    var menuBuilder: (() -> NSMenu)?
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard let event = NSApp.currentEvent else { return nil }
+        let isContextClick = event.type == .rightMouseDown
+            || (event.type == .leftMouseDown && event.modifierFlags.contains(.control))
+        guard isContextClick else { return nil }
+        return super.hitTest(point)
+    }
+
+    override func rightMouseDown(with event: NSEvent) {
+        showMenu(with: event)
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        if event.modifierFlags.contains(.control) {
+            showMenu(with: event)
+        } else {
+            super.mouseDown(with: event)
+        }
+    }
+
+    private func showMenu(with event: NSEvent) {
+        guard let menu = menuBuilder?() else { return }
+        NSMenu.popUpContextMenu(menu, with: event, for: self)
     }
 }
