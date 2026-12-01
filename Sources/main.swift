@@ -1,17 +1,15 @@
 import AppKit
 import SwiftUI
+@preconcurrency import UserNotifications
 
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNUserNotificationCenterDelegate {
     private var statusItem: NSStatusItem!
     private var popover: NSPopover!
     private var viewModel: AppViewModel!
     private var eventMonitor: Any?
     private var keyMonitor: Any?
     private var sigtermSource: DispatchSourceSignal?
-    private lazy var notificationBanner = FloatingNotificationController { [weak self] in
-        self?.showPopover()
-    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         // 单实例保护：防止菜单栏出现重复图标
@@ -37,6 +35,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
         let vm = AppViewModel()
         self.viewModel = vm
+
+        setupNotifications()
 
         vm.onSystemNotificationRequested = { [weak self] title, message, isWarning in
             self?.sendSystemNotification(title: title, message: message, isWarning: isWarning)
@@ -241,221 +241,69 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         NSApp.terminate(nil)
     }
 
-    // MARK: - 悬浮横幅通知（不依赖系统通知权限与签名状态，100% 必达）
+    // MARK: - 原生系统通知 (UNUserNotificationCenter)
+
+    private var supportsUserNotifications: Bool {
+        Bundle.main.bundleURL.pathExtension == "app" && Bundle.main.bundleIdentifier != nil
+    }
+
+    private func setupNotifications() {
+        guard supportsUserNotifications else { return }
+        let center = UNUserNotificationCenter.current()
+        center.delegate = self
+        center.requestAuthorization(options: [.alert, .sound]) { _, _ in }
+    }
 
     private func sendSystemNotification(title: String, message: String, isWarning: Bool) {
-        notificationBanner.show(
-            title: title.isEmpty ? "ProxyLauncher" : title,
-            message: message,
-            isWarning: isWarning
-        )
-    }
-}
-
-// MARK: - 原生毛玻璃右上角悬浮通知横幅
-
-private struct FloatingNotificationVisualEffect: NSViewRepresentable {
-    func makeNSView(context: Context) -> NSVisualEffectView {
-        let view = NSVisualEffectView()
-        view.material = .popover
-        view.blendingMode = .behindWindow
-        view.state = .active
-        return view
-    }
-
-    func updateNSView(_ nsView: NSVisualEffectView, context: Context) {}
-}
-
-private struct FloatingNotificationView: View {
-    let title: String
-    let message: String
-    let isWarning: Bool
-    let onHoverChanged: (Bool) -> Void
-    let onTap: () -> Void
-    let onDismiss: () -> Void
-
-    var body: some View {
-        HStack(alignment: .top, spacing: 10) {
-            ZStack {
-                Circle()
-                    .fill((isWarning ? Color.orange : Color.accentColor).opacity(0.16))
-                    .frame(width: 30, height: 30)
-                Image(systemName: isWarning ? "exclamationmark.triangle.fill" : "network")
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundColor(isWarning ? .orange : .accentColor)
-            }
-            .padding(.top, 1)
-
-            VStack(alignment: .leading, spacing: 3) {
-                Text(title)
-                    .font(.system(size: 12.5, weight: .semibold))
-                    .foregroundColor(.primary)
-                    .lineLimit(1)
-                Text(message)
-                    .font(.system(size: 11.5))
-                    .foregroundColor(.secondary)
-                    .lineLimit(3)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-
-            Button {
-                onDismiss()
-            } label: {
-                Image(systemName: "xmark")
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundColor(.secondary)
-                    .frame(width: 18, height: 18)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .help("关闭通知")
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 11)
-        .frame(width: 336)
-        .background(
-            ZStack {
-                FloatingNotificationVisualEffect()
-                Color(nsColor: .windowBackgroundColor).opacity(0.28)
-            }
-        )
-        .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 13, style: .continuous)
-                .stroke(
-                    (isWarning ? Color.orange.opacity(0.45) : Color.primary.opacity(0.14)),
-                    lineWidth: 1
-                )
-        )
-        .contentShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
-        .onTapGesture {
-            onTap()
-        }
-        .onHover { hovering in
-            onHoverChanged(hovering)
-        }
-    }
-}
-
-@MainActor
-private final class FloatingNotificationController {
-    private var panel: NSPanel?
-    private var dismissWorkItem: DispatchWorkItem?
-    private var isHovering = false
-    private let onActivate: () -> Void
-
-    init(onActivate: @escaping () -> Void) {
-        self.onActivate = onActivate
-    }
-
-    func show(title: String, message: String, isWarning: Bool) {
-        dismissWorkItem?.cancel()
-        dismissWorkItem = nil
-        isHovering = false
-
-        let view = FloatingNotificationView(
-            title: title,
-            message: message,
-            isWarning: isWarning,
-            onHoverChanged: { [weak self] hovering in
-                guard let self else { return }
-                self.isHovering = hovering
-                if hovering {
-                    self.dismissWorkItem?.cancel()
-                } else {
-                    self.scheduleAutoDismiss(delay: 2.5)
+        guard supportsUserNotifications else { return }
+        UNUserNotificationCenter.current().getNotificationSettings { settings in
+            let deliver: @Sendable () -> Void = {
+                let content = UNMutableNotificationContent()
+                content.title = title.isEmpty ? "ProxyLauncher" : title
+                content.body = message
+                if isWarning {
+                    content.sound = .default
                 }
-            },
-            onTap: { [weak self] in
-                self?.dismiss()
-                self?.onActivate()
-            },
-            onDismiss: { [weak self] in
-                self?.dismiss()
+                let request = UNNotificationRequest(
+                    identifier: "ProxyLauncher.tun.\(UUID().uuidString)",
+                    content: content,
+                    trigger: nil
+                )
+                UNUserNotificationCenter.current().add(request, withCompletionHandler: nil)
             }
-        )
 
-        let hostingView = NSHostingView(rootView: view)
-        hostingView.layoutSubtreeIfNeeded()
-        let fitting = hostingView.fittingSize
-        let width: CGFloat = 336
-        let height: CGFloat = max(66, ceil(fitting.height))
-
-        let screen = NSScreen.screens.first(where: {
-            NSMouseInRect(NSEvent.mouseLocation, $0.frame, false)
-        }) ?? NSScreen.main
-        let visible = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1280, height: 800)
-        let frame = NSRect(
-            x: visible.maxX - width - 14,
-            y: visible.maxY - height - 12,
-            width: width,
-            height: height
-        )
-
-        let targetPanel: NSPanel
-        if let existing = panel {
-            targetPanel = existing
-        } else {
-            let p = NSPanel(
-                contentRect: frame,
-                styleMask: [.borderless, .nonactivatingPanel],
-                backing: .buffered,
-                defer: false
-            )
-            p.isOpaque = false
-            p.backgroundColor = .clear
-            p.hasShadow = true
-            p.level = .statusBar
-            p.ignoresMouseEvents = false
-            p.isMovable = false
-            p.hidesOnDeactivate = false
-            p.isReleasedWhenClosed = false
-            p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
-            panel = p
-            targetPanel = p
-        }
-
-        targetPanel.contentView = hostingView
-        targetPanel.setFrame(frame, display: true)
-
-        if !targetPanel.isVisible {
-            targetPanel.alphaValue = 0
-            targetPanel.orderFrontRegardless()
-            NSAnimationContext.runAnimationGroup { ctx in
-                ctx.duration = 0.22
-                targetPanel.animator().alphaValue = 1
+            switch settings.authorizationStatus {
+            case .authorized, .provisional:
+                deliver()
+            case .notDetermined:
+                UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { granted, _ in
+                    if granted {
+                        deliver()
+                    }
+                }
+            default:
+                break
             }
-        } else {
-            targetPanel.alphaValue = 1
-            targetPanel.orderFrontRegardless()
         }
-
-        scheduleAutoDismiss(delay: 5.5)
     }
 
-    private func scheduleAutoDismiss(delay: TimeInterval) {
-        dismissWorkItem?.cancel()
-        let item = DispatchWorkItem { [weak self] in
-            guard let self, !self.isHovering else { return }
-            self.dismiss()
-        }
-        dismissWorkItem = item
-        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
+    nonisolated func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        willPresent notification: UNNotification,
+        withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
+    ) {
+        completionHandler([.banner, .list, .sound])
     }
 
-    func dismiss() {
-        dismissWorkItem?.cancel()
-        dismissWorkItem = nil
-        guard let panel, panel.isVisible else { return }
-        NSAnimationContext.runAnimationGroup({ ctx in
-            ctx.duration = 0.22
-            panel.animator().alphaValue = 0
-        }, completionHandler: { [weak panel] in
-            Task { @MainActor in
-                panel?.orderOut(nil)
-            }
-        })
+    nonisolated func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        didReceive response: UNNotificationResponse,
+        withCompletionHandler completionHandler: @escaping () -> Void
+    ) {
+        Task { @MainActor in
+            self.showPopover()
+        }
+        completionHandler()
     }
 }
 

@@ -24,6 +24,7 @@ swiftc \
   -framework Combine \
   -framework SystemConfiguration \
   -framework UniformTypeIdentifiers \
+  -framework UserNotifications \
   "${ROOT_DIR}/Sources/Models.swift" \
   "${ROOT_DIR}/Sources/Services.swift" \
   "${ROOT_DIR}/Sources/ProxyBridgeController.swift" \
@@ -150,6 +151,8 @@ cat > "${APP_BUNDLE}/Contents/Info.plist" <<EOF
     <true/>
     <key>NSHighResolutionCapable</key>
     <true/>
+    <key>NSUserNotificationAlertStyle</key>
+    <string>banner</string>
 </dict>
 </plist>
 EOF
