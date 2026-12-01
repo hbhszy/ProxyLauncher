@@ -3,6 +3,7 @@ using System.Collections;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.Net.NetworkInformation;
 using System.Net.Sockets;
 using System.Threading.Tasks;
 using System.Windows;
@@ -106,6 +107,83 @@ namespace ProxyLauncher
                 _fallbackGray = Win32Interop.CreateGrayscalePreservingAlpha(rtb);
             }
             return grayscale ? _fallbackGray : _fallbackNormal;
+        }
+    }
+
+    public static class TunDetector
+    {
+        private static readonly string[] ExcludedKeywords = new string[]
+        {
+            "npcap", "filter", "scheduler", "miniport", "teredo", "6to4",
+            "ip-https", "loopback", "hyper-v", "vmware", "virtualbox",
+            "tailscale", "zerotier", "sangfor", "f5 networks"
+        };
+
+        private static readonly string[] TunDescriptionKeywords = new string[]
+        {
+            "meta tunnel", "wintun", "clash", "mihomo", "sing-box",
+            "sing-tun", "flclash", "hiddify", "nekobox", "nekoray", "v2rayn"
+        };
+
+        private static readonly string[] TunNameKeywords = new string[]
+        {
+            "mihomo", "clash", "sing-tun", "flclash", "hiddify", "utun"
+        };
+
+        /// <summary>
+        /// Returns a short display name of the active proxy TUN adapter (e.g. "Mihomo"),
+        /// or null if no active proxy TUN adapter is detected.
+        /// </summary>
+        public static string DetectActiveTunAdapter()
+        {
+            try
+            {
+                NetworkInterface[] nics = NetworkInterface.GetAllNetworkInterfaces();
+                for (int i = 0; i < nics.Length; i++)
+                {
+                    NetworkInterface nic = nics[i];
+                    if (nic == null) continue;
+                    if (nic.OperationalStatus != OperationalStatus.Up) continue;
+                    if (nic.NetworkInterfaceType == NetworkInterfaceType.Loopback) continue;
+
+                    string name = nic.Name ?? "";
+                    string desc = nic.Description ?? "";
+                    string nameLower = name.ToLowerInvariant();
+                    string descLower = desc.ToLowerInvariant();
+
+                    if (ContainsAny(nameLower, ExcludedKeywords) || ContainsAny(descLower, ExcludedKeywords))
+                    {
+                        continue;
+                    }
+
+                    bool matchedDesc = ContainsAny(descLower, TunDescriptionKeywords);
+                    bool matchedName = ContainsAny(nameLower, TunNameKeywords);
+
+                    if (matchedDesc || matchedName)
+                    {
+                        string label = !string.IsNullOrWhiteSpace(name) ? name.Trim() : desc.Trim();
+                        if (!string.IsNullOrWhiteSpace(desc)
+                            && !string.Equals(label, desc.Trim(), StringComparison.OrdinalIgnoreCase)
+                            && label.Length <= 20)
+                        {
+                            return label;
+                        }
+                        return string.IsNullOrWhiteSpace(label) ? "TUN" : label;
+                    }
+                }
+            }
+            catch { }
+            return null;
+        }
+
+        private static bool ContainsAny(string haystack, string[] needles)
+        {
+            if (string.IsNullOrEmpty(haystack)) return false;
+            for (int i = 0; i < needles.Length; i++)
+            {
+                if (haystack.IndexOf(needles[i], StringComparison.Ordinal) >= 0) return true;
+            }
+            return false;
         }
     }
 

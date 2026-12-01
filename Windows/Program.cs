@@ -381,6 +381,10 @@ namespace ProxyLauncher
             {
                 UpdateTrayIcon(status);
             };
+            _vm.TrayNotificationRequested += delegate(string title, string message, bool isWarning)
+            {
+                ShowTrayNotification(title, message, isWarning);
+            };
             _vm.RequestRestartAsAdmin += OnRequestRestartAsAdmin;
             _vm.RequestQuit += delegate() { PerformShutdown(); };
 
@@ -450,6 +454,19 @@ namespace ProxyLauncher
                 string tip = "ProxyLauncher · " + status.Label;
                 if (tip.Length > 63) tip = tip.Substring(0, 63);
                 _trayIcon.Text = tip;
+            }
+            catch { }
+        }
+
+        private void ShowTrayNotification(string title, string message, bool isWarning)
+        {
+            if (_trayIcon == null || _isShuttingDown) return;
+            try
+            {
+                _trayIcon.BalloonTipTitle = string.IsNullOrEmpty(title) ? "ProxyLauncher" : title;
+                _trayIcon.BalloonTipText = message ?? "";
+                _trayIcon.BalloonTipIcon = isWarning ? ToolTipIcon.Warning : ToolTipIcon.Info;
+                _trayIcon.ShowBalloonTip(5000);
             }
             catch { }
         }

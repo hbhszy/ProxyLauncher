@@ -824,6 +824,17 @@ namespace ProxyLauncher
                 root.Children.Add(d2);
             }
 
+            // TUN Conflict Banner
+            if (!string.IsNullOrEmpty(_vm.ActiveTunAdapterName))
+            {
+                UIElement tunBanner = BuildTunConflictBanner(_vm.ActiveTunAdapterName);
+                DockPanel.SetDock(tunBanner, Dock.Top);
+                root.Children.Add(tunBanner);
+                Border dTun = UIFactory.Divider(_palette);
+                DockPanel.SetDock(dTun, Dock.Top);
+                root.Children.Add(dTun);
+            }
+
             // Admin Elevation Banner (Windows-specific: WinDivert needs Admin)
             if (_vm.IsProxyBridgeInstalled && _vm.Config.ProxyBridgeEnabled && !_vm.IsAdmin)
             {
@@ -1028,6 +1039,37 @@ namespace ProxyLauncher
                 }
             }
             return _vm.ProxyStatus.Label;
+        }
+
+        private UIElement BuildTunConflictBanner(string adapterName)
+        {
+            Border banner = new Border
+            {
+                Background = _palette.WarnBannerBg,
+                Padding = new Thickness(12, 6, 12, 6)
+            };
+            StackPanel sp = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            UIElement warn = UIFactory.WarningGlyph(12, _palette.Orange);
+            FrameworkElement warnFe = warn as FrameworkElement;
+            if (warnFe != null) warnFe.Margin = new Thickness(0, 0, 6, 0);
+            sp.Children.Add(warn);
+
+            string text = _vm.Config.ProxyBridgeEnabled
+                ? string.Format("检测到 TUN（{0}）运行中，可能与分流冲突", adapterName)
+                : string.Format("检测到 TUN（{0}），已自动暂停分流", adapterName);
+
+            sp.Children.Add(new TextBlock
+            {
+                Text = text,
+                FontFamily = UIFactory.UiFont,
+                FontSize = 11,
+                Foreground = _palette.PrimaryText,
+                VerticalAlignment = VerticalAlignment.Center,
+                TextTrimming = TextTrimming.CharacterEllipsis
+            });
+
+            banner.Child = sp;
+            return banner;
         }
 
         private UIElement BuildAdminBanner()

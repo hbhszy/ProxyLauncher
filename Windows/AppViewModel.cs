@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Net.NetworkInformation;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -18,6 +19,7 @@ namespace ProxyLauncher
         public event Action<ProxyStatus> ProxyStatusChanged;
         public event Action<Size> PreferredSizeChanged;
         public event Action LogsUpdated;
+        public event Action<string, string, bool> TrayNotificationRequested;
         public event Action<string> RequestRestartAsAdmin;
         public event Action RequestQuit;
 
@@ -26,10 +28,13 @@ namespace ProxyLauncher
         private readonly ProxyBridgeController _pbController;
         private readonly HashSet<string> _proxiedPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         private readonly DispatcherTimer _runningPollTimer;
+        private readonly DispatcherTimer _tunPollTimer;
 
         private CancellationTokenSource _toastCts;
         private CancellationTokenSource _pbReloadCts;
+        private CancellationTokenSource _tunDebounceCts;
         private bool _isModalDialogOpen;
+        private bool _disposed;
 
         public ProxyConfig Config { get; private set; }
         public List<AppEntry> Apps { get; private set; }
@@ -43,6 +48,8 @@ namespace ProxyLauncher
         public ProxyBridgeEngineState PbState { get; private set; }
         public List<ProxyBridgeLogLine> PbLogs { get; private set; }
         public bool IsModalDialogOpen { get { return _isModalDialogOpen; } }
+        public string ActiveTunAdapterName { get; private set; }
+        public bool PausedByTunConflict { get; private set; }
 
         public bool IsAdmin { get { return Win32Interop.IsRunningAsAdmin(); } }
 
@@ -128,10 +135,26 @@ namespace ProxyLauncher
                 SyncRunningStatesAsync();
             };
 
+            _tunPollTimer = new DispatcherTimer(DispatcherPriority.Background, _dispatcher);
+            _tunPollTimer.Interval = TimeSpan.FromSeconds(3.0);
+            _tunPollTimer.Tick += delegate(object s, EventArgs e)
+            {
+                CheckTunConflictAsync(false);
+            };
+            _tunPollTimer.Start();
+
+            NetworkChange.NetworkAddressChanged += OnNetworkChanged;
+            NetworkChange.NetworkAvailabilityChanged += OnNetworkAvailabilityChanged;
+
             Task.Run(async delegate()
             {
                 await CheckProxyAsync();
-                if (IsProxyBridgeInstalled && Config.ProxyBridgeEnabled && IsAdmin)
+                string initialTun = TunDetector.DetectActiveTunAdapter();
+                if (!string.IsNullOrEmpty(initialTun))
+                {
+                    RunOnUI(delegate() { HandleTunDetectionResult(initialTun, true); });
+                }
+                else if (IsProxyBridgeInstalled && Config.ProxyBridgeEnabled && IsAdmin)
                 {
                     await ApplyProxyBridgeNowAsync();
                 }
@@ -208,11 +231,12 @@ namespace ProxyLauncher
                         int rows = Math.Max(1, (totalTiles + 3) / 4);
                         int visibleRows = Math.Min(rows, 3);
                         double headerHeight = 54;
+                        double tunExtra = !string.IsNullOrEmpty(ActiveTunAdapterName) ? 40 : 0;
                         double adminExtra = (IsProxyBridgeInstalled && Config.ProxyBridgeEnabled && !IsAdmin) ? 40 : 0;
                         double errorExtra = (PbState.Kind == ProxyBridgeEngineStateKind.Error && IsProxyBridgeInstalled && Config.ProxyBridgeEnabled) ? 44 : 0;
                         double alertExtra = PendingAlert != null ? 66 : 0;
                         double gridHeight = visibleRows * 86 + 22;
-                        return new Size(336, headerHeight + adminExtra + errorExtra + alertExtra + gridHeight);
+                        return new Size(336, headerHeight + tunExtra + adminExtra + errorExtra + alertExtra + gridHeight);
                     case ActiveScreenKind.AddApps:
                         return new Size(364, 440);
                     case ActiveScreenKind.Logs:
@@ -458,6 +482,7 @@ namespace ProxyLauncher
                 return;
             }
 
+            PausedByTunConflict = false;
             Config.ProxyBridgeEnabled = enabled;
             SaveConfig();
             CancelPendingReload();
@@ -473,7 +498,14 @@ namespace ProxyLauncher
                     return;
                 }
                 Task.Run(async delegate() { await ApplyProxyBridgeNowAsync(); });
-                ShowToast(ToastKind.Info, "正在启动 ProxyBridge 系统级分流...");
+                if (!string.IsNullOrEmpty(ActiveTunAdapterName))
+                {
+                    ShowToast(ToastKind.Warning, string.Format("检测到 TUN（{0}）仍在运行，建议先关闭 Clash TUN 以防冲突", ActiveTunAdapterName));
+                }
+                else
+                {
+                    ShowToast(ToastKind.Info, "正在启动 ProxyBridge 系统级分流...");
+                }
             }
             else
             {
@@ -482,6 +514,117 @@ namespace ProxyLauncher
             }
             NotifyStateChanged();
             NotifyPreferredSize();
+        }
+
+        private void OnNetworkChanged(object sender, EventArgs e)
+        {
+            ScheduleDebouncedTunCheck();
+        }
+
+        private void OnNetworkAvailabilityChanged(object sender, NetworkAvailabilityEventArgs e)
+        {
+            ScheduleDebouncedTunCheck();
+        }
+
+        private void ScheduleDebouncedTunCheck()
+        {
+            if (_disposed) return;
+            try
+            {
+                CancellationTokenSource prev = Interlocked.Exchange(ref _tunDebounceCts, new CancellationTokenSource());
+                if (prev != null)
+                {
+                    try { prev.Cancel(); } catch { }
+                }
+                CancellationToken token = _tunDebounceCts.Token;
+                Task.Run(async delegate()
+                {
+                    try
+                    {
+                        await Task.Delay(500, token);
+                        if (!token.IsCancellationRequested && !_disposed)
+                        {
+                            CheckTunConflictAsync(false);
+                        }
+                    }
+                    catch (TaskCanceledException) { }
+                });
+            }
+            catch { }
+        }
+
+        private void CheckTunConflictAsync(bool isInitialCheck)
+        {
+            if (_disposed) return;
+            Task.Run(delegate()
+            {
+                string detected = TunDetector.DetectActiveTunAdapter();
+                RunOnUI(delegate()
+                {
+                    if (!_disposed)
+                    {
+                        HandleTunDetectionResult(detected, isInitialCheck);
+                    }
+                });
+            });
+        }
+
+        private void HandleTunDetectionResult(string detectedAdapter, bool isInitialCheck)
+        {
+            bool wasActive = !string.IsNullOrEmpty(ActiveTunAdapterName);
+            bool nowActive = !string.IsNullOrEmpty(detectedAdapter);
+
+            if (nowActive)
+            {
+                bool nameChanged = !string.Equals(ActiveTunAdapterName, detectedAdapter, StringComparison.OrdinalIgnoreCase);
+                ActiveTunAdapterName = detectedAdapter;
+
+                if ((!wasActive || isInitialCheck) && IsProxyBridgeInstalled && Config.ProxyBridgeEnabled)
+                {
+                    Config.ProxyBridgeEnabled = false;
+                    SaveConfig();
+                    CancelPendingReload();
+                    PausedByTunConflict = true;
+                    Task.Run(async delegate() { await _pbController.StopAsync(); });
+
+                    ShowToast(ToastKind.Warning, string.Format("检测到 TUN（{0}），已自动关闭分流引擎", detectedAdapter));
+                    NotifyTray(
+                        "检测到 Clash TUN 已开启",
+                        string.Format("检测到虚拟网卡「{0}」，已自动关闭 ProxyBridge 分流引擎以避免冲突。", detectedAdapter),
+                        true);
+                    NotifyStateChanged();
+                    NotifyPreferredSize();
+                }
+                else if (!wasActive || nameChanged)
+                {
+                    NotifyStateChanged();
+                    NotifyPreferredSize();
+                }
+            }
+            else if (wasActive)
+            {
+                string prevName = ActiveTunAdapterName;
+                bool wasPausedByTun = PausedByTunConflict;
+                ActiveTunAdapterName = null;
+                PausedByTunConflict = false;
+
+                if (wasPausedByTun && IsProxyBridgeInstalled && !Config.ProxyBridgeEnabled)
+                {
+                    NotifyTray(
+                        "Clash TUN 已关闭",
+                        string.Format("虚拟网卡「{0}」已停止，如需恢复按应用分流请在 ProxyLauncher 中重新开启总开关。", prevName),
+                        false);
+                }
+
+                NotifyStateChanged();
+                NotifyPreferredSize();
+            }
+        }
+
+        private void NotifyTray(string title, string message, bool isWarning)
+        {
+            Action<string, string, bool> handler = TrayNotificationRequested;
+            if (handler != null) handler(title, message, isWarning);
         }
 
         public void SetProxyBridgeSelected(bool selected, AppEntry entry)
@@ -1129,8 +1272,16 @@ namespace ProxyLauncher
 
         public void Dispose()
         {
+            _disposed = true;
+            try { NetworkChange.NetworkAddressChanged -= OnNetworkChanged; } catch { }
+            try { NetworkChange.NetworkAvailabilityChanged -= OnNetworkAvailabilityChanged; } catch { }
             _runningPollTimer.Stop();
+            _tunPollTimer.Stop();
             CancelPendingReload();
+            if (_tunDebounceCts != null)
+            {
+                try { _tunDebounceCts.Cancel(); } catch { }
+            }
             if (_toastCts != null)
             {
                 try { _toastCts.Cancel(); } catch { }
