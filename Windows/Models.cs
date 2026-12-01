@@ -211,6 +211,7 @@ namespace ProxyLauncher
         public bool ProxyBridgeEnabled { get; set; }
         public ProxyBridgeProxyType ProxyBridgeProxyType { get; set; }
         public bool ProxyBridgeEnableDNS { get; set; }
+        public bool AutoResumeAfterTun { get; set; }
         public List<string> ProxyBridgeAppPaths { get; set; }
         public bool ProxyBridgeInitialized { get; set; }
         public string ProxyBridgeCustomDir { get; set; }
@@ -234,6 +235,7 @@ namespace ProxyLauncher
             ProxyBridgeEnabled = true;
             ProxyBridgeProxyType = ProxyBridgeProxyType.Socks5;
             ProxyBridgeEnableDNS = true;
+            AutoResumeAfterTun = true;
             ProxyBridgeAppPaths = new List<string>();
             ProxyBridgeInitialized = false;
             ProxyBridgeCustomDir = "";
@@ -672,6 +674,7 @@ namespace ProxyLauncher
             root["autoChromiumFlags"] = cfg.AutoChromiumFlags;
             root["customAppPaths"] = cfg.CustomAppPaths;
             root["injectAgyGatewayProxy"] = cfg.InjectAgyGatewayProxy;
+            root["autoResumeAfterTun"] = cfg.AutoResumeAfterTun;
             root["managedAppPaths"] = cfg.ManagedAppPaths;
             root["managedAppsInitialized"] = cfg.ManagedAppsInitialized;
             root["noProxy"] = cfg.NoProxy ?? "";
@@ -702,6 +705,7 @@ namespace ProxyLauncher
             cfg.ProxyBridgeEnabled = ReadBool(root, "proxyBridgeEnabled", true);
             cfg.ProxyBridgeProxyType = EnumHelpers.ParseProxyType(ReadString(root, "proxyBridgeProxyType", "socks5"));
             cfg.ProxyBridgeEnableDNS = ReadBool(root, "proxyBridgeEnableDNS", true);
+            cfg.AutoResumeAfterTun = ReadBool(root, "autoResumeAfterTun", true);
             cfg.ProxyBridgeAppPaths = ReadPathList(root, "proxyBridgeAppPaths");
             cfg.ProxyBridgeInitialized = ReadBool(root, "proxyBridgeInitialized", false);
             cfg.ProxyBridgeCustomDir = ReadString(root, "proxyBridgeCustomDir", "");

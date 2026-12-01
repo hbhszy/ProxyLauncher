@@ -111,6 +111,7 @@ struct ProxyConfig: Codable, Equatable {
     var proxyBridgeEnabled: Bool = true
     var proxyBridgeProxyType: ProxyBridgeProxyType = .socks5
     var proxyBridgeEnableDNS: Bool = true
+    var autoResumeAfterTun: Bool = true
     var proxyBridgeAppPaths: [String] = []
     var proxyBridgeInitialized: Bool = false
 
@@ -133,6 +134,7 @@ struct ProxyConfig: Codable, Equatable {
         proxyBridgeEnabled: Bool = true,
         proxyBridgeProxyType: ProxyBridgeProxyType = .socks5,
         proxyBridgeEnableDNS: Bool = true,
+        autoResumeAfterTun: Bool = true,
         proxyBridgeAppPaths: [String] = [],
         proxyBridgeInitialized: Bool = false,
         managedAppPaths: [String] = [],
@@ -150,6 +152,7 @@ struct ProxyConfig: Codable, Equatable {
         self.proxyBridgeEnabled = proxyBridgeEnabled
         self.proxyBridgeProxyType = proxyBridgeProxyType
         self.proxyBridgeEnableDNS = proxyBridgeEnableDNS
+        self.autoResumeAfterTun = autoResumeAfterTun
         self.proxyBridgeAppPaths = proxyBridgeAppPaths
         self.proxyBridgeInitialized = proxyBridgeInitialized
         self.managedAppPaths = managedAppPaths
@@ -170,6 +173,7 @@ struct ProxyConfig: Codable, Equatable {
         proxyBridgeEnabled = try c.decodeIfPresent(Bool.self, forKey: .proxyBridgeEnabled) ?? true
         proxyBridgeProxyType = try c.decodeIfPresent(ProxyBridgeProxyType.self, forKey: .proxyBridgeProxyType) ?? .socks5
         proxyBridgeEnableDNS = try c.decodeIfPresent(Bool.self, forKey: .proxyBridgeEnableDNS) ?? true
+        autoResumeAfterTun = try c.decodeIfPresent(Bool.self, forKey: .autoResumeAfterTun) ?? true
         proxyBridgeAppPaths = try c.decodeIfPresent([String].self, forKey: .proxyBridgeAppPaths) ?? []
         proxyBridgeInitialized = try c.decodeIfPresent(Bool.self, forKey: .proxyBridgeInitialized) ?? false
         managedAppPaths = try c.decodeIfPresent([String].self, forKey: .managedAppPaths) ?? []

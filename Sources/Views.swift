@@ -757,6 +757,7 @@ private struct GlobalSettingsView: View {
     @State private var proxyURL: String = ""
     @State private var pbProxyType: ProxyBridgeProxyType = .socks5
     @State private var pbEnableDNS: Bool = true
+    @State private var autoResumeAfterTun: Bool = true
     @State private var isLoaded: Bool = false
 
     var body: some View {
@@ -821,6 +822,9 @@ private struct GlobalSettingsView: View {
                             }
 
                             Toggle("远程 DNS 解析（遇公司 VPN 冲突可关）", isOn: $pbEnableDNS)
+                                .font(.system(size: 12))
+
+                            Toggle("TUN 关闭后自动恢复分流", isOn: $autoResumeAfterTun)
                                 .font(.system(size: 12))
                         }
                     } else {
@@ -908,12 +912,16 @@ private struct GlobalSettingsView: View {
             proxyURL = vm.config.proxyURL
             pbProxyType = vm.config.proxyBridgeProxyType
             pbEnableDNS = vm.config.proxyBridgeEnableDNS
+            autoResumeAfterTun = vm.config.autoResumeAfterTun
             isLoaded = true
         }
         .onChange(of: pbProxyType) { _ in
             if isLoaded { saveOnly() }
         }
         .onChange(of: pbEnableDNS) { _ in
+            if isLoaded { saveOnly() }
+        }
+        .onChange(of: autoResumeAfterTun) { _ in
             if isLoaded { saveOnly() }
         }
         .onDisappear {
@@ -934,20 +942,24 @@ private struct GlobalSettingsView: View {
         let oldURL = vm.config.proxyURL
         let oldType = vm.config.proxyBridgeProxyType
         let oldDNS = vm.config.proxyBridgeEnableDNS
+        let oldAutoResume = vm.config.autoResumeAfterTun
 
         let nextURL = ProxyURLParser.normalize(proxyURL).isEmpty
             ? "http://127.0.0.1:7897"
             : ProxyURLParser.normalize(proxyURL)
-        guard oldURL != nextURL || oldType != pbProxyType || oldDNS != pbEnableDNS else {
+        guard oldURL != nextURL || oldType != pbProxyType || oldDNS != pbEnableDNS || oldAutoResume != autoResumeAfterTun else {
             return
         }
+
+        let needPBReload = (oldURL != nextURL || oldType != pbProxyType || oldDNS != pbEnableDNS)
 
         vm.config.proxyURL = nextURL
         vm.config.proxyBridgeProxyType = pbProxyType
         vm.config.proxyBridgeEnableDNS = pbEnableDNS
+        vm.config.autoResumeAfterTun = autoResumeAfterTun
         vm.saveConfig()
 
-        if vm.config.proxyBridgeEnabled {
+        if needPBReload && vm.config.proxyBridgeEnabled {
             vm.scheduleProxyBridgeReload()
         }
     }

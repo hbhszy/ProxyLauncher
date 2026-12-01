@@ -58,6 +58,7 @@ final class AppViewModel: ObservableObject {
     private var toastTask: Task<Void, Never>?
     private var pbReloadTask: Task<Void, Never>?
     private var tunDebounceTask: Task<Void, Never>?
+    private var tunAutoResumeTask: Task<Void, Never>?
     private var tunPollTimer: Timer?
     private var networkMonitor: NetworkChangeMonitor?
 
@@ -86,7 +87,7 @@ final class AppViewModel: ObservableObject {
         case .logs:
             return NSSize(width: 320, height: 380)
         case .settings:
-            return NSSize(width: 316, height: isProxyBridgeInstalled ? 348 : 368)
+            return NSSize(width: 316, height: isProxyBridgeInstalled ? 378 : 368)
         case .appDetail:
             return NSSize(width: 316, height: isProxyBridgeInstalled ? 356 : 230)
         }
@@ -177,6 +178,7 @@ final class AppViewModel: ObservableObject {
     deinit {
         tunPollTimer?.invalidate()
         tunDebounceTask?.cancel()
+        tunAutoResumeTask?.cancel()
         networkMonitor?.stop()
         let nc = NSWorkspace.shared.notificationCenter
         for obs in observers {
@@ -189,6 +191,8 @@ final class AppViewModel: ObservableObject {
         tunPollTimer = nil
         tunDebounceTask?.cancel()
         tunDebounceTask = nil
+        tunAutoResumeTask?.cancel()
+        tunAutoResumeTask = nil
         networkMonitor?.stop()
         networkMonitor = nil
         pbReloadTask?.cancel()
@@ -385,6 +389,8 @@ final class AppViewModel: ObservableObject {
             showToast(.warning, "未检测到 /Applications/ProxyBridge.app")
             return
         }
+        tunAutoResumeTask?.cancel()
+        tunAutoResumeTask = nil
         pausedByTunConflict = false
         config.proxyBridgeEnabled = enabled
         saveConfig()
@@ -449,6 +455,10 @@ final class AppViewModel: ObservableObject {
         let wasActive = activeTunAdapterName != nil
 
         if let detectedAdapter {
+            // 若正处于 TUN 闪断后的自动恢复等待期，立即取消恢复，保留 pausedByTunConflict 状态
+            tunAutoResumeTask?.cancel()
+            tunAutoResumeTask = nil
+
             let nameChanged = activeTunAdapterName?.caseInsensitiveCompare(detectedAdapter) != .orderedSame
             activeTunAdapterName = detectedAdapter
 
@@ -475,17 +485,87 @@ final class AppViewModel: ObservableObject {
             let prevName = activeTunAdapterName ?? "TUN"
             let wasPausedByTun = pausedByTunConflict
             activeTunAdapterName = nil
-            pausedByTunConflict = false
 
             if wasPausedByTun && isProxyBridgeInstalled && !config.proxyBridgeEnabled {
-                notifySystem(
-                    title: "Clash TUN 已关闭",
-                    message: "虚拟网卡「\(prevName)」已停止，如需恢复按应用分流请在 ProxyLauncher 中重新开启总开关。",
-                    isWarning: false
-                )
+                if config.autoResumeAfterTun {
+                    scheduleTunAutoResume(prevName: prevName)
+                } else {
+                    pausedByTunConflict = false
+                    notifySystem(
+                        title: "Clash TUN 已关闭",
+                        message: "虚拟网卡「\(prevName)」已停止，如需恢复按应用分流请在 ProxyLauncher 中重新开启总开关。",
+                        isWarning: false
+                    )
+                }
+            } else {
+                pausedByTunConflict = false
             }
 
             notifyPreferredSize()
+        }
+    }
+
+    private func scheduleTunAutoResume(prevName: String) {
+        tunAutoResumeTask?.cancel()
+        tunAutoResumeTask = Task { [weak self] in
+            // 4 秒防抖，避开 Clash 切换配置/重载内核时的 TUN 短暂闪断
+            try? await Task.sleep(nanoseconds: 4_000_000_000)
+            guard !Task.isCancelled, let self else { return }
+
+            let stillTun = await Task.detached(priority: .utility) {
+                TunDetector.detectActiveTunAdapter()
+            }.value
+            guard !Task.isCancelled else { return }
+            if let stillTun {
+                self.handleTunDetectionResult(stillTun, isInitialCheck: false)
+                return
+            }
+
+            guard self.activeTunAdapterName == nil,
+                  self.pausedByTunConflict,
+                  self.isProxyBridgeInstalled,
+                  !self.config.proxyBridgeEnabled,
+                  self.config.autoResumeAfterTun else {
+                return
+            }
+
+            let probe = await ProxyProbe.check(rawURL: self.config.proxyURL)
+            guard !Task.isCancelled else { return }
+            self.proxyStatus = probe
+            self.onProxyStatusChanged?(probe)
+
+            guard self.activeTunAdapterName == nil,
+                  self.pausedByTunConflict,
+                  self.isProxyBridgeInstalled,
+                  !self.config.proxyBridgeEnabled,
+                  self.config.autoResumeAfterTun else {
+                return
+            }
+
+            self.pausedByTunConflict = false
+            self.tunAutoResumeTask = nil
+
+            if probe.isOnline {
+                self.config.proxyBridgeEnabled = true
+                self.saveConfig()
+                self.pbReloadTask?.cancel()
+                Task {
+                    await self.applyProxyBridgeNow()
+                }
+                self.showToast(.success, "Clash TUN 已关闭，已自动恢复分流")
+                self.notifySystem(
+                    title: "Clash TUN 已关闭",
+                    message: "虚拟网卡「\(prevName)」已停止，已自动恢复 ProxyBridge 按应用分流。",
+                    isWarning: false
+                )
+                self.notifyPreferredSize()
+            } else {
+                self.notifySystem(
+                    title: "Clash TUN 已关闭",
+                    message: "虚拟网卡「\(prevName)」已停止，但代理端口未在线，未自动恢复分流。",
+                    isWarning: false
+                )
+            }
         }
     }
 

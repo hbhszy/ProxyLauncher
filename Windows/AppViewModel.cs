@@ -33,6 +33,7 @@ namespace ProxyLauncher
         private CancellationTokenSource _toastCts;
         private CancellationTokenSource _pbReloadCts;
         private CancellationTokenSource _tunDebounceCts;
+        private CancellationTokenSource _tunAutoResumeCts;
         private bool _isModalDialogOpen;
         private bool _disposed;
 
@@ -242,7 +243,7 @@ namespace ProxyLauncher
                     case ActiveScreenKind.Logs:
                         return new Size(364, 400);
                     case ActiveScreenKind.Settings:
-                        return new Size(336, IsProxyBridgeInstalled ? (IsAdmin ? 415 : 460) : 395);
+                        return new Size(336, IsProxyBridgeInstalled ? (IsAdmin ? 445 : 490) : 395);
                     case ActiveScreenKind.AppDetail:
                         return new Size(336, IsProxyBridgeInstalled ? 390 : 280);
                     default:
@@ -482,6 +483,7 @@ namespace ProxyLauncher
                 return;
             }
 
+            CancelPendingTunAutoResume();
             PausedByTunConflict = false;
             Config.ProxyBridgeEnabled = enabled;
             SaveConfig();
@@ -576,6 +578,9 @@ namespace ProxyLauncher
 
             if (nowActive)
             {
+                // 若正处于 TUN 闪断后的自动恢复等待期，立即取消恢复，保留 PausedByTunConflict 状态
+                CancelPendingTunAutoResume();
+
                 bool nameChanged = !string.Equals(ActiveTunAdapterName, detectedAdapter, StringComparison.OrdinalIgnoreCase);
                 ActiveTunAdapterName = detectedAdapter;
 
@@ -606,19 +611,125 @@ namespace ProxyLauncher
                 string prevName = ActiveTunAdapterName;
                 bool wasPausedByTun = PausedByTunConflict;
                 ActiveTunAdapterName = null;
-                PausedByTunConflict = false;
 
                 if (wasPausedByTun && IsProxyBridgeInstalled && !Config.ProxyBridgeEnabled)
                 {
-                    NotifyTray(
-                        "Clash TUN 已关闭",
-                        string.Format("虚拟网卡「{0}」已停止，如需恢复按应用分流请在 ProxyLauncher 中重新开启总开关。", prevName),
-                        false);
+                    if (Config.AutoResumeAfterTun && IsAdmin)
+                    {
+                        ScheduleTunAutoResume(prevName);
+                    }
+                    else
+                    {
+                        PausedByTunConflict = false;
+                        NotifyTray(
+                            "Clash TUN 已关闭",
+                            string.Format("虚拟网卡「{0}」已停止，如需恢复按应用分流请在 ProxyLauncher 中重新开启总开关。", prevName),
+                            false);
+                    }
+                }
+                else
+                {
+                    PausedByTunConflict = false;
                 }
 
                 NotifyStateChanged();
                 NotifyPreferredSize();
             }
+        }
+
+        private void CancelPendingTunAutoResume()
+        {
+            CancellationTokenSource prev = Interlocked.Exchange(ref _tunAutoResumeCts, null);
+            if (prev != null)
+            {
+                try { prev.Cancel(); } catch { }
+            }
+        }
+
+        private void ScheduleTunAutoResume(string prevName)
+        {
+            if (_disposed) return;
+            try
+            {
+                CancellationTokenSource cts = new CancellationTokenSource();
+                CancellationTokenSource prev = Interlocked.Exchange(ref _tunAutoResumeCts, cts);
+                if (prev != null)
+                {
+                    try { prev.Cancel(); } catch { }
+                }
+                CancellationToken token = cts.Token;
+                Task.Run(async delegate()
+                {
+                    try
+                    {
+                        // 4 秒防抖，避开 Clash 切换配置/重载内核时的 TUN 短暂闪断
+                        await Task.Delay(4000, token);
+                        if (token.IsCancellationRequested || _disposed) return;
+
+                        string stillTun = TunDetector.DetectActiveTunAdapter();
+                        if (token.IsCancellationRequested || _disposed) return;
+                        if (!string.IsNullOrEmpty(stillTun))
+                        {
+                            RunOnUI(delegate()
+                            {
+                                if (!_disposed) HandleTunDetectionResult(stillTun, false);
+                            });
+                            return;
+                        }
+
+                        string proxyURL = Config.ProxyURL;
+                        ProxyStatus probe = await ProxyProbe.CheckAsync(proxyURL);
+                        if (token.IsCancellationRequested || _disposed) return;
+
+                        RunOnUI(delegate()
+                        {
+                            if (token.IsCancellationRequested || _disposed) return;
+
+                            ProxyStatus = probe;
+                            Action<ProxyStatus> statusHandler = ProxyStatusChanged;
+                            if (statusHandler != null) statusHandler(probe);
+
+                            if (!string.IsNullOrEmpty(ActiveTunAdapterName)
+                                || !PausedByTunConflict
+                                || !IsProxyBridgeInstalled
+                                || Config.ProxyBridgeEnabled
+                                || !Config.AutoResumeAfterTun
+                                || !IsAdmin)
+                            {
+                                return;
+                            }
+
+                            PausedByTunConflict = false;
+                            if (probe.IsOnline)
+                            {
+                                Config.ProxyBridgeEnabled = true;
+                                SaveConfig();
+                                CancelPendingReload();
+                                Task.Run(async delegate() { await ApplyProxyBridgeNowAsync(); });
+
+                                ShowToast(ToastKind.Success, "Clash TUN 已关闭，已自动恢复分流");
+                                NotifyTray(
+                                    "Clash TUN 已关闭",
+                                    string.Format("虚拟网卡「{0}」已停止，已自动恢复 ProxyBridge 按应用分流。", prevName),
+                                    false);
+                                NotifyStateChanged();
+                                NotifyPreferredSize();
+                            }
+                            else
+                            {
+                                NotifyTray(
+                                    "Clash TUN 已关闭",
+                                    string.Format("虚拟网卡「{0}」已停止，但代理端口未在线，未自动恢复分流。", prevName),
+                                    false);
+                                NotifyStateChanged();
+                            }
+                        });
+                    }
+                    catch (TaskCanceledException) { }
+                    catch { }
+                });
+            }
+            catch { }
         }
 
         private void NotifyTray(string title, string message, bool isWarning)
@@ -978,7 +1089,7 @@ namespace ProxyLauncher
             NotifyStateChanged();
         }
 
-        public void UpdateGlobalSettings(string rawProxyURL, ProxyBridgeProxyType pbType, bool enableDNS)
+        public void UpdateGlobalSettings(string rawProxyURL, ProxyBridgeProxyType pbType, bool enableDNS, bool autoResumeAfterTun)
         {
             string oldURL = Config.ProxyURL;
             ProxyBridgeProxyType oldType = Config.ProxyBridgeProxyType;
@@ -988,6 +1099,7 @@ namespace ProxyLauncher
             Config.ProxyURL = string.IsNullOrEmpty(norm) ? "http://127.0.0.1:7897" : norm;
             Config.ProxyBridgeProxyType = pbType;
             Config.ProxyBridgeEnableDNS = enableDNS;
+            Config.AutoResumeAfterTun = autoResumeAfterTun;
             SaveConfig();
 
             if (Config.ProxyBridgeEnabled && IsAdmin
@@ -1278,6 +1390,7 @@ namespace ProxyLauncher
             _runningPollTimer.Stop();
             _tunPollTimer.Stop();
             CancelPendingReload();
+            CancelPendingTunAutoResume();
             if (_tunDebounceCts != null)
             {
                 try { _tunDebounceCts.Cancel(); } catch { }

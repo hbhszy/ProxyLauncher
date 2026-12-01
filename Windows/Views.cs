@@ -1751,6 +1751,7 @@ namespace ProxyLauncher
         private readonly TextBlock _loginHintText;
         private ProxyBridgeProxyType _pbProxyType;
         private bool _pbEnableDNS;
+        private bool _autoResumeAfterTun;
 
         public GlobalSettingsScreenView(AppViewModel vm, ThemePalette pal)
         {
@@ -1758,6 +1759,7 @@ namespace ProxyLauncher
             _palette = pal;
             _pbProxyType = vm.Config.ProxyBridgeProxyType;
             _pbEnableDNS = vm.Config.ProxyBridgeEnableDNS;
+            _autoResumeAfterTun = vm.Config.AutoResumeAfterTun;
             LastChildFill = true;
 
             // Header
@@ -1901,8 +1903,20 @@ namespace ProxyLauncher
                         _pbEnableDNS = v;
                         SaveOnly();
                     });
-                dnsCheck.Margin = new Thickness(0, 0, 0, 12);
+                dnsCheck.Margin = new Thickness(0, 0, 0, 8);
                 body.Children.Add(dnsCheck);
+
+                StackPanel autoResumeCheck = UIFactory.CreateStyledCheckbox(
+                    "TUN 关闭后自动恢复分流",
+                    _autoResumeAfterTun,
+                    pal,
+                    delegate(bool v)
+                    {
+                        _autoResumeAfterTun = v;
+                        SaveOnly();
+                    });
+                autoResumeCheck.Margin = new Thickness(0, 0, 0, 12);
+                body.Children.Add(autoResumeCheck);
             }
             else
             {
@@ -2084,7 +2098,7 @@ namespace ProxyLauncher
 
         private void SaveOnly()
         {
-            _vm.UpdateGlobalSettings(_proxyBox.Text, _pbProxyType, _pbEnableDNS);
+            _vm.UpdateGlobalSettings(_proxyBox.Text, _pbProxyType, _pbEnableDNS, _autoResumeAfterTun);
         }
 
         private void SaveAndClose()
