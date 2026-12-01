@@ -38,6 +38,9 @@ final class AppViewModel: ObservableObject {
     // ProxyBridge 引擎状态与实时日志
     @Published var pbState: ProxyBridgeEngineState = ProxyBridgeController.isInstalled ? .stopped : .notInstalled
     @Published var pbLogs: [ProxyBridgeLogLine] = []
+    // Clash / 代理 TUN 冲突监控状态
+    @Published var activeTunAdapterName: String? = nil
+    private(set) var pausedByTunConflict: Bool = false
 
     /// 供 AppDelegate 订阅，用于更新菜单栏状态图标
     var onProxyStatusChanged: ((ProxyStatus) -> Void)?
@@ -45,6 +48,8 @@ final class AppViewModel: ObservableObject {
     var onRunModalPanel: ((() -> Void) -> Void)?
     /// 供 AppDelegate 根据内容动态调整 Popover 尺寸
     var onPreferredSizeChanged: ((NSSize) -> Void)?
+    /// 供 AppDelegate 发送系统通知（title, message, isWarning）
+    var onSystemNotificationRequested: ((String, String, Bool) -> Void)?
 
     private let store = ConfigStore()
     private let pbController = ProxyBridgeController()
@@ -52,6 +57,9 @@ final class AppViewModel: ObservableObject {
     private var observers: [NSObjectProtocol] = []
     private var toastTask: Task<Void, Never>?
     private var pbReloadTask: Task<Void, Never>?
+    private var tunDebounceTask: Task<Void, Never>?
+    private var tunPollTimer: Timer?
+    private var networkMonitor: NetworkChangeMonitor?
 
     var isProxyBridgeInstalled: Bool {
         ProxyBridgeController.isInstalled
@@ -65,13 +73,14 @@ final class AppViewModel: ObservableObject {
             let rows = max(1, (totalTiles + 3) / 4)
             let visibleRows = min(rows, 3)
             let headerHeight: CGFloat = 50
+            let tunExtra: CGFloat = activeTunAdapterName != nil ? 38 : 0
             let errorExtra: CGFloat = {
                 if case .error = pbState, isProxyBridgeInstalled && config.proxyBridgeEnabled { return 42 }
                 return 0
             }()
             let alertExtra: CGFloat = pendingAlert != nil ? 62 : 0
             let gridHeight: CGFloat = CGFloat(visibleRows) * 82 + 20
-            return NSSize(width: 320, height: headerHeight + errorExtra + alertExtra + gridHeight)
+            return NSSize(width: 320, height: headerHeight + tunExtra + errorExtra + alertExtra + gridHeight)
         case .addApps:
             return NSSize(width: 348, height: 420)
         case .logs:
@@ -149,17 +158,26 @@ final class AppViewModel: ObservableObject {
         }
 
         setupWorkspaceObservers()
+        setupTunMonitoring()
         refreshApps()
 
         Task {
             await checkProxy()
-            if ProxyBridgeController.isInstalled && self.config.proxyBridgeEnabled {
+            let initialTun = await Task.detached(priority: .utility) {
+                TunDetector.detectActiveTunAdapter()
+            }.value
+            if let initialTun {
+                self.handleTunDetectionResult(initialTun, isInitialCheck: true)
+            } else if ProxyBridgeController.isInstalled && self.config.proxyBridgeEnabled {
                 await self.applyProxyBridgeNow()
             }
         }
     }
 
     deinit {
+        tunPollTimer?.invalidate()
+        tunDebounceTask?.cancel()
+        networkMonitor?.stop()
         let nc = NSWorkspace.shared.notificationCenter
         for obs in observers {
             nc.removeObserver(obs)
@@ -167,6 +185,12 @@ final class AppViewModel: ObservableObject {
     }
 
     func stopProxyBridgeForTermination() {
+        tunPollTimer?.invalidate()
+        tunPollTimer = nil
+        tunDebounceTask?.cancel()
+        tunDebounceTask = nil
+        networkMonitor?.stop()
+        networkMonitor = nil
         pbReloadTask?.cancel()
         pbController.stopSyncForTermination()
     }
@@ -211,6 +235,7 @@ final class AppViewModel: ObservableObject {
         if !ProxyBridgeController.isInstalled {
             pbState = .notInstalled
         }
+        checkTunConflict(isInitialCheck: false)
         Task {
             await checkProxy()
         }
@@ -360,6 +385,7 @@ final class AppViewModel: ObservableObject {
             showToast(.warning, "未检测到 /Applications/ProxyBridge.app")
             return
         }
+        pausedByTunConflict = false
         config.proxyBridgeEnabled = enabled
         saveConfig()
 
@@ -368,13 +394,103 @@ final class AppViewModel: ObservableObject {
             Task {
                 await applyProxyBridgeNow()
             }
-            showToast(.info, "正在启动 ProxyBridge 系统级分流...")
+            if let tun = activeTunAdapterName {
+                showToast(.warning, "检测到 TUN（\(tun)）仍在运行，建议先关闭 Clash TUN 以防冲突")
+            } else {
+                showToast(.info, "正在启动 ProxyBridge 系统级分流...")
+            }
         } else {
             Task {
                 await pbController.stop()
             }
             showToast(.info, "已暂停 ProxyBridge 分流（可安全开启 Clash TUN）")
         }
+        notifyPreferredSize()
+    }
+
+    // MARK: - TUN 冲突监控
+
+    private func setupTunMonitoring() {
+        let monitor = NetworkChangeMonitor { [weak self] in
+            Task { @MainActor in
+                self?.scheduleDebouncedTunCheck()
+            }
+        }
+        monitor.start()
+        networkMonitor = monitor
+
+        tunPollTimer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                self?.checkTunConflict(isInitialCheck: false)
+            }
+        }
+    }
+
+    private func scheduleDebouncedTunCheck() {
+        tunDebounceTask?.cancel()
+        tunDebounceTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 500_000_000)
+            guard !Task.isCancelled, let self else { return }
+            self.checkTunConflict(isInitialCheck: false)
+        }
+    }
+
+    private func checkTunConflict(isInitialCheck: Bool) {
+        Task { [weak self] in
+            let detected = await Task.detached(priority: .utility) {
+                TunDetector.detectActiveTunAdapter()
+            }.value
+            guard let self else { return }
+            self.handleTunDetectionResult(detected, isInitialCheck: isInitialCheck)
+        }
+    }
+
+    private func handleTunDetectionResult(_ detectedAdapter: String?, isInitialCheck: Bool) {
+        let wasActive = activeTunAdapterName != nil
+
+        if let detectedAdapter {
+            let nameChanged = activeTunAdapterName?.caseInsensitiveCompare(detectedAdapter) != .orderedSame
+            activeTunAdapterName = detectedAdapter
+
+            if (!wasActive || isInitialCheck) && isProxyBridgeInstalled && config.proxyBridgeEnabled {
+                config.proxyBridgeEnabled = false
+                saveConfig()
+                pbReloadTask?.cancel()
+                pausedByTunConflict = true
+                Task {
+                    await pbController.stop()
+                }
+
+                showToast(.warning, "检测到 TUN（\(detectedAdapter)），已自动关闭分流引擎")
+                notifySystem(
+                    title: "检测到 Clash TUN 已开启",
+                    message: "检测到虚拟网卡「\(detectedAdapter)」，已自动关闭 ProxyBridge 分流引擎以避免冲突。",
+                    isWarning: true
+                )
+                notifyPreferredSize()
+            } else if !wasActive || nameChanged {
+                notifyPreferredSize()
+            }
+        } else if wasActive {
+            let prevName = activeTunAdapterName ?? "TUN"
+            let wasPausedByTun = pausedByTunConflict
+            activeTunAdapterName = nil
+            pausedByTunConflict = false
+
+            if wasPausedByTun && isProxyBridgeInstalled && !config.proxyBridgeEnabled {
+                notifySystem(
+                    title: "Clash TUN 已关闭",
+                    message: "虚拟网卡「\(prevName)」已停止，如需恢复按应用分流请在 ProxyLauncher 中重新开启总开关。",
+                    isWarning: false
+                )
+            }
+
+            notifyPreferredSize()
+        }
+    }
+
+    private func notifySystem(title: String, message: String, isWarning: Bool) {
+        onSystemNotificationRequested?(title, message, isWarning)
     }
 
     func setProxyBridgeSelected(_ selected: Bool, for entry: AppEntry) {

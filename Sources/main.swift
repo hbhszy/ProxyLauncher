@@ -1,8 +1,9 @@
 import AppKit
 import SwiftUI
+@preconcurrency import UserNotifications
 
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNUserNotificationCenterDelegate {
     private var statusItem: NSStatusItem!
     private var popover: NSPopover!
     private var viewModel: AppViewModel!
@@ -34,6 +35,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
         let vm = AppViewModel()
         self.viewModel = vm
+
+        setupNotifications()
+
+        vm.onSystemNotificationRequested = { [weak self] title, message, isWarning in
+            self?.sendSystemNotification(title: title, message: message, isWarning: isWarning)
+        }
 
         let pop = NSPopover()
         pop.contentSize = vm.preferredPopoverSize
@@ -232,6 +239,61 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     @objc private func menuQuit() {
         NSApp.terminate(nil)
+    }
+
+    // MARK: - 系统通知
+
+    private var supportsUserNotifications: Bool {
+        Bundle.main.bundleURL.pathExtension == "app" && Bundle.main.bundleIdentifier != nil
+    }
+
+    private func setupNotifications() {
+        guard supportsUserNotifications else { return }
+        let center = UNUserNotificationCenter.current()
+        center.delegate = self
+        center.requestAuthorization(options: [.alert, .sound]) { _, _ in }
+    }
+
+    private func sendSystemNotification(title: String, message: String, isWarning: Bool) {
+        guard supportsUserNotifications else { return }
+        let center = UNUserNotificationCenter.current()
+        center.getNotificationSettings { settings in
+            let deliver: @Sendable () -> Void = {
+                let content = UNMutableNotificationContent()
+                content.title = title.isEmpty ? "ProxyLauncher" : title
+                content.body = message
+                if isWarning {
+                    content.sound = .default
+                }
+                let request = UNNotificationRequest(
+                    identifier: "ProxyLauncher.tun.\(UUID().uuidString)",
+                    content: content,
+                    trigger: nil
+                )
+                UNUserNotificationCenter.current().add(request, withCompletionHandler: nil)
+            }
+
+            switch settings.authorizationStatus {
+            case .authorized, .provisional:
+                deliver()
+            case .notDetermined:
+                UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { granted, _ in
+                    if granted {
+                        deliver()
+                    }
+                }
+            default:
+                break
+            }
+        }
+    }
+
+    nonisolated func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        willPresent notification: UNNotification,
+        withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
+    ) {
+        completionHandler([.banner, .sound])
     }
 }
 

@@ -29,6 +29,7 @@ struct PopoverRootView: View {
         .onChange(of: vm.activeScreen) { _ in vm.notifyPreferredSize() }
         .onChange(of: vm.managedApps.count) { _ in vm.notifyPreferredSize() }
         .onChange(of: vm.pbState) { _ in vm.notifyPreferredSize() }
+        .onChange(of: vm.activeTunAdapterName) { _ in vm.notifyPreferredSize() }
         .onChange(of: vm.pendingAlert?.id) { _ in vm.notifyPreferredSize() }
         .onAppear { vm.notifyPreferredSize() }
     }
@@ -48,6 +49,28 @@ private struct MinimalHomeView: View {
 
             if let alert = vm.pendingAlert {
                 PendingAlertBanner(vm: vm, alert: alert)
+                Divider()
+            }
+
+            if let tunName = vm.activeTunAdapterName {
+                HStack(spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 11))
+                        .foregroundColor(.orange)
+                    Text(
+                        vm.config.proxyBridgeEnabled
+                            ? "检测到 TUN（\(tunName)）运行中，可能与分流冲突"
+                            : "检测到 TUN（\(tunName)），已自动暂停分流"
+                    )
+                    .font(.system(size: 11))
+                    .foregroundColor(.primary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(Color.orange.opacity(0.08))
                 Divider()
             }
 

@@ -1,6 +1,7 @@
 import AppKit
 import Darwin
 import Foundation
+import SystemConfiguration
 
 final class IconCache {
     static let shared = IconCache()
@@ -22,6 +23,187 @@ final class IconCache {
         cache[path] = img
         lock.unlock()
         return img
+    }
+}
+
+enum TunDetector {
+    /// 检测当前是否存在活跃的代理 TUN 虚拟网卡（如 Clash / Mihomo / FlClash / Surge / Sing-box 等）。
+    /// 返回接口名（如 "utun5"），若无活跃代理 TUN 则返回 nil。
+    /// 自动排除 macOS 系统自带的无 IPv4 utun 接口以及 Tailscale (100.64.0.0/10)。
+    static func detectActiveTunAdapter() -> String? {
+        var ifaddrPtr: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifaddrPtr) == 0, let firstAddr = ifaddrPtr else {
+            return nil
+        }
+        defer { freeifaddrs(firstAddr) }
+
+        var candidates: [String] = []
+        var seenCandidates = Set<String>()
+
+        var ptr: UnsafeMutablePointer<ifaddrs>? = firstAddr
+        while let current = ptr {
+            let iface = current.pointee
+            ptr = iface.ifa_next
+
+            guard let cName = iface.ifa_name, let sa = iface.ifa_addr else { continue }
+            guard sa.pointee.sa_family == UInt8(AF_INET) else { continue }
+
+            let flags = Int32(iface.ifa_flags)
+            guard (flags & IFF_UP) != 0,
+                  (flags & IFF_RUNNING) != 0,
+                  (flags & IFF_LOOPBACK) == 0 else {
+                continue
+            }
+
+            let name = String(cString: cName)
+            let lowerName = name.lowercased()
+            guard lowerName.hasPrefix("utun") || lowerName.hasPrefix("tun") else {
+                continue
+            }
+
+            let sin = sa.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee }
+            let ip = UInt32(bigEndian: sin.sin_addr.s_addr)
+            if ip == 0 { continue }
+
+            let b0 = (ip >> 24) & 0xFF
+            let b1 = (ip >> 16) & 0xFF
+            let b2 = (ip >> 8) & 0xFF
+            let b3 = ip & 0xFF
+
+            // 排除回环、链路本地、Tailscale / CGNAT (100.64.0.0/10)
+            if b0 == 127 { continue }
+            if b0 == 169 && b1 == 254 { continue }
+            if b0 == 100 && b1 >= 64 && b1 <= 127 { continue }
+
+            // 高置信度命中：Clash / Mihomo / FlClash / Surge / Stash 常用 TUN 网段 198.18.0.0/15
+            if b0 == 198 && (b1 == 18 || b1 == 19) {
+                return name
+            }
+
+            // 高置信度命中：sing-box / Hiddify / NekoBox 常用 TUN 网关 172.18.0.1 / 172.19.0.1
+            if b0 == 172 && (b1 == 18 || b1 == 19) && b2 == 0 && b3 <= 2 {
+                return name
+            }
+
+            if seenCandidates.insert(name).inserted {
+                candidates.append(name)
+            }
+        }
+
+        // 若存在其他自定义网段的活跃 utun/tun 接口，检查路由表是否接管了全局流量
+        if !candidates.isEmpty {
+            return detectTunByRoutingTable(candidates: Set(candidates))
+        }
+
+        return nil
+    }
+
+    private static func detectTunByRoutingTable(candidates: Set<String>) -> String? {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/sbin/netstat")
+        process.arguments = ["-rn", "-f", "inet"]
+
+        let outPipe = Pipe()
+        process.standardOutput = outPipe
+        process.standardError = Pipe()
+
+        do {
+            try process.run()
+        } catch {
+            return nil
+        }
+
+        let data = outPipe.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        guard process.terminationStatus == 0,
+              let output = String(data: data, encoding: .utf8) else {
+            return nil
+        }
+
+        var splitLowMatches = Set<String>()
+        var splitHighMatches = Set<String>()
+
+        for rawLine in output.split(separator: "\n") {
+            let cols = rawLine.split(whereSeparator: { $0 == " " || $0 == "\t" })
+            guard cols.count >= 4 else { continue }
+            let dest = String(cols[0])
+            let flags = String(cols[2])
+            let netif = String(cols[3])
+
+            guard candidates.contains(netif) else { continue }
+
+            // 排除仅针对单网卡作用域的 IFSCOPE 路由（标志位含 "I"）
+            if flags.contains("I") { continue }
+
+            if dest == "default" {
+                return netif
+            }
+            if dest == "0/1" || dest == "0.0.0.0/1" {
+                splitLowMatches.insert(netif)
+            } else if dest == "128.0/1" || dest == "128.0.0.0/1" {
+                splitHighMatches.insert(netif)
+            }
+        }
+
+        if let matched = splitLowMatches.intersection(splitHighMatches).sorted().first {
+            return matched
+        }
+        return nil
+    }
+}
+
+final class NetworkChangeMonitor {
+    private var store: SCDynamicStore?
+    private let queue = DispatchQueue(label: "com.proxylauncher.app.networkMonitor", qos: .utility)
+    private let onChange: () -> Void
+
+    init(onChange: @escaping () -> Void) {
+        self.onChange = onChange
+    }
+
+    func start() {
+        guard store == nil else { return }
+
+        var context = SCDynamicStoreContext(
+            version: 0,
+            info: Unmanaged.passUnretained(self).toOpaque(),
+            retain: nil,
+            release: nil,
+            copyDescription: nil
+        )
+
+        let callback: SCDynamicStoreCallBack = { _, _, info in
+            guard let info else { return }
+            let monitor = Unmanaged<NetworkChangeMonitor>.fromOpaque(info).takeUnretainedValue()
+            monitor.onChange()
+        }
+
+        guard let dynamicStore = SCDynamicStoreCreate(
+            nil,
+            "com.proxylauncher.app.NetworkMonitor" as CFString,
+            callback,
+            &context
+        ) else {
+            return
+        }
+
+        let patterns: [CFString] = [
+            "State:/Network/Interface/.*/IPv4" as CFString,
+            "State:/Network/Global/IPv4" as CFString
+        ]
+        SCDynamicStoreSetNotificationKeys(dynamicStore, nil, patterns as CFArray)
+        SCDynamicStoreSetDispatchQueue(dynamicStore, queue)
+        self.store = dynamicStore
+    }
+
+    func stop() {
+        guard let dynamicStore = store else { return }
+        SCDynamicStoreSetDispatchQueue(dynamicStore, nil)
+        store = nil
+    }
+
+    deinit {
+        stop()
     }
 }
 
