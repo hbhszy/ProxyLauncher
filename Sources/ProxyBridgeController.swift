@@ -64,6 +64,103 @@ private final class LockedLineBuffer: @unchecked Sendable {
     }
 }
 
+private final class ProxyBridgeFileLogger: @unchecked Sendable {
+    private let queue = DispatchQueue(label: "com.proxylauncher.pblog", qos: .utility)
+    private let dirURL: URL
+    private let fileURL: URL
+    private let maxLogBytes = 512 * 1024
+    private let keepLogBytes = 256 * 1024
+    private var approxBytes: Int = -1
+    private let formatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        return f
+    }()
+
+    init(directory: URL) {
+        self.dirURL = directory
+        self.fileURL = directory.appendingPathComponent("proxybridge.log")
+    }
+
+    var path: String { fileURL.path }
+
+    func append(date: Date, text: String, isError: Bool) {
+        queue.async { [self] in
+            let ts = self.formatter.string(from: date)
+            let line = isError ? "[\(ts)] [ERR] \(text)\n" : "[\(ts)] \(text)\n"
+            guard let data = line.data(using: .utf8) else { return }
+
+            let fm = FileManager.default
+            do {
+                if !fm.fileExists(atPath: self.dirURL.path) {
+                    try fm.createDirectory(at: self.dirURL, withIntermediateDirectories: true)
+                }
+                if self.approxBytes < 0 {
+                    if let attrs = try? fm.attributesOfItem(atPath: self.fileURL.path),
+                       let size = attrs[.size] as? NSNumber {
+                        self.approxBytes = size.intValue
+                    } else {
+                        self.approxBytes = 0
+                    }
+                }
+
+                if !fm.fileExists(atPath: self.fileURL.path) {
+                    fm.createFile(atPath: self.fileURL.path, contents: nil)
+                }
+                let handle = try FileHandle(forWritingTo: self.fileURL)
+                defer { try? handle.close() }
+                try handle.seekToEnd()
+                try handle.write(contentsOf: data)
+                self.approxBytes += data.count
+
+                if self.approxBytes > self.maxLogBytes {
+                    self.trimLocked()
+                }
+            } catch {
+                // 磁盘写入失败不影响引擎运行
+            }
+        }
+    }
+
+    func clear() {
+        queue.async { [self] in
+            do {
+                if FileManager.default.fileExists(atPath: self.fileURL.path) {
+                    try Data().write(to: self.fileURL, options: .atomic)
+                }
+                self.approxBytes = 0
+            } catch {
+                // 忽略清空异常
+            }
+        }
+    }
+
+    private func trimLocked() {
+        do {
+            let all = try Data(contentsOf: fileURL)
+            if all.count <= keepLogBytes {
+                approxBytes = all.count
+                return
+            }
+            var start = all.count - keepLogBytes
+            while start < all.count && all[start] != 0x0A {
+                start += 1
+            }
+            if start < all.count && all[start] == 0x0A {
+                start += 1
+            }
+            if start >= all.count {
+                start = all.count - keepLogBytes
+            }
+            let trimmed = Data(all[start...])
+            try trimmed.write(to: fileURL, options: .atomic)
+            approxBytes = trimmed.count
+        } catch {
+            // 忽略裁剪异常
+        }
+    }
+}
+
 @MainActor
 final class ProxyBridgeController {
     static let appBundlePath = "/Applications/ProxyBridge.app"
@@ -73,11 +170,33 @@ final class ProxyBridgeController {
     var onStateChanged: ((ProxyBridgeEngineState) -> Void)?
     var onLogAppended: ((ProxyBridgeLogLine) -> Void)?
 
+    private let fileLogger: ProxyBridgeFileLogger
+    private let timeFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm:ss"
+        return f
+    }()
+
     private var currentProcess: Process?
     private var activeAppCount: Int = 0
     private var expectedStop = false
     private var generation: Int = 0
     private var lastErrorLine: String = ""
+
+    var logFilePath: String { fileLogger.path }
+
+    init(logDirectory: URL? = nil) {
+        let dir = logDirectory ?? {
+            let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+                ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Application Support")
+            return appSupport.appendingPathComponent("ProxyLauncher", isDirectory: true)
+        }()
+        self.fileLogger = ProxyBridgeFileLogger(directory: dir)
+    }
+
+    func clearLogFile() {
+        fileLogger.clear()
+    }
 
     static var isInstalled: Bool {
         FileManager.default.isExecutableFile(atPath: executablePath)
@@ -458,10 +577,10 @@ final class ProxyBridgeController {
     }
 
     private func appendLog(_ text: String, isError: Bool) {
-        let formatter = DateFormatter()
-        formatter.dateFormat = "HH:mm:ss"
+        let now = Date()
+        fileLogger.append(date: now, text: text, isError: isError)
         let item = ProxyBridgeLogLine(
-            timestamp: formatter.string(from: Date()),
+            timestamp: timeFormatter.string(from: now),
             text: text,
             isError: isError
         )

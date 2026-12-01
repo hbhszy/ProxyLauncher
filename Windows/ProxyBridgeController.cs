@@ -15,6 +15,13 @@ namespace ProxyLauncher
         public event Action<ProxyBridgeLogLine> LogAppended;
 
         private readonly string _profileDir;
+        private readonly string _logFilePath;
+        private readonly object _logFileLock = new object();
+        private long _logApproxBytes = -1;
+        private const long MaxLogBytes = 512 * 1024;
+        private const long KeepLogBytes = 256 * 1024;
+        private static readonly UTF8Encoding Utf8NoBom = new UTF8Encoding(false);
+
         private Win32Interop.ChildProcessJob _job;
         private Process _currentProcess;
         private int _activeAppCount;
@@ -24,9 +31,12 @@ namespace ProxyLauncher
         private string _lastErrorLine = "";
         private readonly object _procLock = new object();
 
+        public string LogFilePath { get { return _logFilePath; } }
+
         public ProxyBridgeController(string profileDir)
         {
             _profileDir = profileDir;
+            _logFilePath = string.IsNullOrEmpty(profileDir) ? null : Path.Combine(profileDir, "proxybridge.log");
             _job = new Win32Interop.ChildProcessJob();
         }
 
@@ -795,11 +805,98 @@ namespace ProxyLauncher
 
         private void AppendLog(string text, bool isError)
         {
+            DateTime now = DateTime.Now;
+            PersistLogLine(now, text, isError);
             Action<ProxyBridgeLogLine> handler = LogAppended;
             if (handler != null)
             {
-                handler(new ProxyBridgeLogLine(DateTime.Now.ToString("HH:mm:ss"), text, isError));
+                handler(new ProxyBridgeLogLine(now.ToString("HH:mm:ss"), text, isError));
             }
+        }
+
+        public void ClearLogFile()
+        {
+            if (string.IsNullOrEmpty(_logFilePath)) return;
+            lock (_logFileLock)
+            {
+                try
+                {
+                    if (File.Exists(_logFilePath))
+                    {
+                        File.WriteAllText(_logFilePath, "", Utf8NoBom);
+                    }
+                    _logApproxBytes = 0;
+                }
+                catch { }
+            }
+        }
+
+        private void PersistLogLine(DateTime timestamp, string text, bool isError)
+        {
+            if (string.IsNullOrEmpty(_logFilePath)) return;
+            string formatted = isError
+                ? string.Format("[{0:yyyy-MM-dd HH:mm:ss}] [ERR] {1}{2}", timestamp, text, Environment.NewLine)
+                : string.Format("[{0:yyyy-MM-dd HH:mm:ss}] {1}{2}", timestamp, text, Environment.NewLine);
+
+            lock (_logFileLock)
+            {
+                try
+                {
+                    if (!Directory.Exists(_profileDir)) Directory.CreateDirectory(_profileDir);
+                    if (_logApproxBytes < 0)
+                    {
+                        _logApproxBytes = File.Exists(_logFilePath) ? new FileInfo(_logFilePath).Length : 0;
+                    }
+
+                    byte[] bytes = Utf8NoBom.GetBytes(formatted);
+                    using (FileStream fs = new FileStream(_logFilePath, FileMode.Append, FileAccess.Write, FileShare.ReadWrite))
+                    {
+                        fs.Write(bytes, 0, bytes.Length);
+                    }
+                    _logApproxBytes += bytes.Length;
+
+                    if (_logApproxBytes > MaxLogBytes)
+                    {
+                        TrimLogFileLocked();
+                    }
+                }
+                catch { }
+            }
+        }
+
+        private void TrimLogFileLocked()
+        {
+            try
+            {
+                byte[] all = File.ReadAllBytes(_logFilePath);
+                if (all.Length <= KeepLogBytes)
+                {
+                    _logApproxBytes = all.Length;
+                    return;
+                }
+
+                int start = all.Length - (int)KeepLogBytes;
+                while (start < all.Length && all[start] != (byte)'\n')
+                {
+                    start++;
+                }
+                if (start < all.Length && all[start] == (byte)'\n')
+                {
+                    start++;
+                }
+                if (start >= all.Length)
+                {
+                    start = all.Length - (int)KeepLogBytes;
+                }
+
+                int keepLen = all.Length - start;
+                using (FileStream fs = new FileStream(_logFilePath, FileMode.Create, FileAccess.Write, FileShare.ReadWrite))
+                {
+                    fs.Write(all, start, keepLen);
+                }
+                _logApproxBytes = keepLen;
+            }
+            catch { }
         }
 
         public void Dispose()

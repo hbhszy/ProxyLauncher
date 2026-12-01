@@ -878,6 +878,7 @@ namespace ProxyLauncher
         public void ClearPBLogs()
         {
             PbLogs.Clear();
+            _pbController.ClearLogFile();
             Action handler = LogsUpdated;
             if (handler != null) handler();
         }

@@ -54,6 +54,7 @@
 
 - 持久化配置：`%APPDATA%\ProxyLauncher\config.json`
 - 动态生成的引擎配置：`%APPDATA%\ProxyLauncher\active.pbprofile`
+- 连接日志（自动滚动，上限 512 KB）：`%APPDATA%\ProxyLauncher\proxybridge.log`
 
 ---
 
@@ -82,7 +83,8 @@ chmod +x build.sh
 
 ### 配置文件（macOS）
 
-持久化配置路径：`~/Library/Application Support/ProxyLauncher/config.json`
+- 持久化配置路径：`~/Library/Application Support/ProxyLauncher/config.json`
+- 连接日志（自动滚动，上限 512 KB）：`~/Library/Application Support/ProxyLauncher/proxybridge.log`
 
 ---
 

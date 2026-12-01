@@ -51,8 +51,8 @@ final class AppViewModel: ObservableObject {
     /// 供 AppDelegate 发送系统通知（title, message, isWarning）
     var onSystemNotificationRequested: ((String, String, Bool) -> Void)?
 
-    private let store = ConfigStore()
-    private let pbController = ProxyBridgeController()
+    private let store: ConfigStore
+    private let pbController: ProxyBridgeController
     private var proxiedPaths = Set<String>()
     private var observers: [NSObjectProtocol] = []
     private var toastTask: Task<Void, Never>?
@@ -98,6 +98,9 @@ final class AppViewModel: ObservableObject {
     }
 
     init() {
+        let store = ConfigStore()
+        self.store = store
+        self.pbController = ProxyBridgeController(logDirectory: store.configDir)
         var loaded = store.load()
 
         // 首次升级适配 ProxyBridge 时，若本机已安装 Gemini / Antigravity 则自动默认勾选
@@ -634,6 +637,7 @@ final class AppViewModel: ObservableObject {
 
     func clearPBLogs() {
         pbLogs.removeAll()
+        pbController.clearLogFile()
     }
 
     func openProxyBridgeDownloadPage() {

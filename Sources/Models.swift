@@ -259,6 +259,7 @@ final class ConfigStore {
         self.configFileURL = configDirURL.appendingPathComponent("config.json")
     }
 
+    var configDir: URL { configDirURL }
     var configPath: String { configFileURL.path }
 
     func load() -> ProxyConfig {
