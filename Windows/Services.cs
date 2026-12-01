@@ -439,7 +439,9 @@ namespace ProxyLauncher
                 }
             }
 
-            // Handle Squirrel app-* version folders (e.g., Discord\app-1.0.9xxx\Discord.exe)
+            // Handle Squirrel / Velopack app-* version folders in BOTH directions:
+            // 1) Entry is inside app-x.y.z\Foo.exe -> match sibling app-*\Foo.exe or root stub Foo.exe
+            // 2) Entry is root stub Root\Foo.exe (e.g., Google\Gemini\Gemini.exe) -> match Root\app-*\Foo.exe
             string dir = Path.GetDirectoryName(exePath);
             if (!string.IsNullOrEmpty(dir))
             {
@@ -457,6 +459,18 @@ namespace ProxyLauncher
                             {
                                 return true;
                             }
+                        }
+                    }
+                }
+                else
+                {
+                    string childAppPrefix = (dir.EndsWith("\\") ? dir : (dir + "\\")) + "app-";
+                    foreach (string rp in runningPaths)
+                    {
+                        if (rp.StartsWith(childAppPrefix, StringComparison.OrdinalIgnoreCase)
+                            && string.Equals(Path.GetFileName(rp), exeName, StringComparison.OrdinalIgnoreCase))
+                        {
+                            return true;
                         }
                     }
                 }
@@ -1017,6 +1031,7 @@ namespace ProxyLauncher
             string targetExe = Path.GetFileName(targetStd);
             string msixSegment = AppScanner.GetWindowsAppsPackageSegment(targetStd);
             string squirrelRootPrefix = null;
+            string childAppPrefix = null;
 
             string dir = Path.GetDirectoryName(targetStd);
             if (!string.IsNullOrEmpty(dir))
@@ -1029,6 +1044,10 @@ namespace ProxyLauncher
                     {
                         squirrelRootPrefix = parent.EndsWith("\\") ? parent : (parent + "\\");
                     }
+                }
+                else
+                {
+                    childAppPrefix = (dir.EndsWith("\\") ? dir : (dir + "\\")) + "app-";
                 }
             }
 
@@ -1058,6 +1077,12 @@ namespace ProxyLauncher
                         }
                         else if (squirrelRootPrefix != null
                             && std.StartsWith(squirrelRootPrefix, StringComparison.OrdinalIgnoreCase)
+                            && string.Equals(Path.GetFileName(std), targetExe, StringComparison.OrdinalIgnoreCase))
+                        {
+                            matched = true;
+                        }
+                        else if (childAppPrefix != null
+                            && std.StartsWith(childAppPrefix, StringComparison.OrdinalIgnoreCase)
                             && string.Equals(Path.GetFileName(std), targetExe, StringComparison.OrdinalIgnoreCase))
                         {
                             matched = true;
