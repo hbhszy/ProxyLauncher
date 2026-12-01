@@ -262,16 +262,25 @@ namespace ProxyLauncher
         {
             _runningPollTimer.Start();
             SyncRunningStatesAsync();
+            bool stateChanged = false;
             if (!IsProxyBridgeInstalled)
             {
-                PbState = ProxyBridgeEngineState.NotInstalled();
+                if (PbState.Kind != ProxyBridgeEngineStateKind.NotInstalled)
+                {
+                    PbState = ProxyBridgeEngineState.NotInstalled();
+                    stateChanged = true;
+                }
             }
             else if (!IsAdmin && PbState.Kind != ProxyBridgeEngineStateKind.NeedAdmin)
             {
                 PbState = ProxyBridgeEngineState.NeedAdmin();
+                stateChanged = true;
             }
-            NotifyStateChanged();
-            Task.Run(async delegate() { await CheckProxyAsync(); });
+            if (stateChanged)
+            {
+                NotifyStateChanged();
+            }
+            Task.Run(async delegate() { await CheckProxyAsync(true); });
         }
 
         public void OnPopoverClosed()
@@ -291,20 +300,39 @@ namespace ProxyLauncher
             NotifyPreferredSize();
         }
 
-        public async Task CheckProxyAsync()
+        public Task CheckProxyAsync()
         {
-            RunOnUI(delegate()
+            return CheckProxyAsync(false);
+        }
+
+        public async Task CheckProxyAsync(bool silent)
+        {
+            if (!silent || ProxyStatus.Kind == ProxyStatusKind.Checking)
             {
-                ProxyStatus = ProxyStatus.Checking();
-                NotifyStateChanged();
-            });
+                RunOnUI(delegate()
+                {
+                    if (ProxyStatus.Kind != ProxyStatusKind.Checking)
+                    {
+                        ProxyStatus = ProxyStatus.Checking();
+                        NotifyStateChanged();
+                    }
+                });
+            }
             ProxyStatus status = await ProxyProbe.CheckAsync(Config.ProxyURL);
             RunOnUI(delegate()
             {
+                bool changed = ProxyStatus == null
+                    || ProxyStatus.Kind != status.Kind
+                    || !string.Equals(ProxyStatus.Host, status.Host, StringComparison.OrdinalIgnoreCase)
+                    || ProxyStatus.Port != status.Port
+                    || !string.Equals(ProxyStatus.ErrorMessage, status.ErrorMessage, StringComparison.Ordinal);
                 ProxyStatus = status;
-                Action<ProxyStatus> handler = ProxyStatusChanged;
-                if (handler != null) handler(status);
-                NotifyStateChanged();
+                if (changed)
+                {
+                    Action<ProxyStatus> handler = ProxyStatusChanged;
+                    if (handler != null) handler(status);
+                    NotifyStateChanged();
+                }
             });
         }
 
@@ -990,6 +1018,7 @@ namespace ProxyLauncher
 
         public void RecheckProxyBridgeInstallation()
         {
+            ProxyBridgeController.InvalidateExecutablePathCache();
             if (IsProxyBridgeInstalled)
             {
                 if (!IsAdmin)

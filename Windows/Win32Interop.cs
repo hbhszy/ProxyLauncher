@@ -27,18 +27,24 @@ namespace ProxyLauncher
     {
         // ── Admin / Elevation ────────────────────────────────────────────────
 
+        private static bool? _cachedIsAdmin;
+
         public static bool IsRunningAsAdmin()
         {
+            if (_cachedIsAdmin.HasValue) return _cachedIsAdmin.Value;
             try
             {
                 using (WindowsIdentity id = WindowsIdentity.GetCurrent())
                 {
                     WindowsPrincipal principal = new WindowsPrincipal(id);
-                    return principal.IsInRole(WindowsBuiltInRole.Administrator);
+                    bool isAdmin = principal.IsInRole(WindowsBuiltInRole.Administrator);
+                    _cachedIsAdmin = isAdmin;
+                    return isAdmin;
                 }
             }
             catch
             {
+                _cachedIsAdmin = false;
                 return false;
             }
         }

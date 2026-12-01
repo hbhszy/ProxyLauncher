@@ -89,18 +89,32 @@ namespace ProxyLauncher
 
         public void ShowPopover(bool anchorToCursor)
         {
-            _vm.OnPopoverOpened();
             WpfSize target = _vm.PreferredPopoverSize;
-            Width = target.Width;
-            Height = target.Height;
+            if (Math.Abs(Width - target.Width) > 0.5) Width = target.Width;
+            if (Math.Abs(Height - target.Height) > 0.5) Height = target.Height;
+
+            bool hadSource = PresentationSource.FromVisual(this) != null;
+            if (hadSource)
+            {
+                PositionNearTray(anchorToCursor);
+            }
 
             if (!IsVisible)
             {
                 Show();
             }
-            PositionNearTray(anchorToCursor);
+
+            if (!hadSource)
+            {
+                PositionNearTray(anchorToCursor);
+            }
+
             Activate();
             Focus();
+
+            Dispatcher.BeginInvoke(
+                System.Windows.Threading.DispatcherPriority.Loaded,
+                new Action(delegate() { _vm.OnPopoverOpened(); }));
         }
 
         public void HidePopover()
@@ -266,6 +280,9 @@ namespace ProxyLauncher
         private PopoverWindow _popover;
         private NotifyIcon _trayIcon;
         private Icon _currentTrayIconHandle;
+        private ProxyStatusKind? _lastTrayStatusKind;
+        private bool? _lastTrayDarkTaskbar;
+        private string _lastTrayTip;
         private bool _startMinimized;
         private bool _enableAutostartOnLaunch;
         private bool _isShuttingDown;
@@ -445,15 +462,26 @@ namespace ProxyLauncher
             if (_trayIcon == null) return;
             try
             {
-                Icon next = TrayIconRenderer.RenderTrayIcon(status.Kind);
-                Icon prev = _currentTrayIconHandle;
-                _currentTrayIconHandle = next;
-                _trayIcon.Icon = next;
-                if (prev != null) prev.Dispose();
+                bool darkTaskbar = Win32Interop.IsSystemTrayDarkTheme();
+                if (!_lastTrayStatusKind.HasValue || _lastTrayStatusKind.Value != status.Kind
+                    || !_lastTrayDarkTaskbar.HasValue || _lastTrayDarkTaskbar.Value != darkTaskbar)
+                {
+                    Icon next = TrayIconRenderer.RenderTrayIcon(status.Kind);
+                    Icon prev = _currentTrayIconHandle;
+                    _currentTrayIconHandle = next;
+                    _trayIcon.Icon = next;
+                    if (prev != null) prev.Dispose();
+                    _lastTrayStatusKind = status.Kind;
+                    _lastTrayDarkTaskbar = darkTaskbar;
+                }
 
                 string tip = "ProxyLauncher · " + status.Label;
                 if (tip.Length > 63) tip = tip.Substring(0, 63);
-                _trayIcon.Text = tip;
+                if (!string.Equals(_lastTrayTip, tip, StringComparison.Ordinal))
+                {
+                    _trayIcon.Text = tip;
+                    _lastTrayTip = tip;
+                }
             }
             catch { }
         }

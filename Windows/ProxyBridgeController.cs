@@ -30,7 +30,43 @@ namespace ProxyLauncher
             _job = new Win32Interop.ChildProcessJob();
         }
 
+        private static readonly object ExeCacheLock = new object();
+        private static bool _exeCacheValid;
+        private static string _exeCacheCustomDir;
+        private static string _exeCacheResult;
+
+        public static void InvalidateExecutablePathCache()
+        {
+            lock (ExeCacheLock)
+            {
+                _exeCacheValid = false;
+                _exeCacheCustomDir = null;
+                _exeCacheResult = null;
+            }
+        }
+
         public static string FindExecutablePath(string customDir)
+        {
+            string normalizedCustom = (customDir ?? "").Trim();
+            lock (ExeCacheLock)
+            {
+                if (_exeCacheValid && string.Equals(_exeCacheCustomDir, normalizedCustom, StringComparison.OrdinalIgnoreCase))
+                {
+                    return _exeCacheResult;
+                }
+            }
+
+            string found = FindExecutablePathUncached(normalizedCustom);
+            lock (ExeCacheLock)
+            {
+                _exeCacheValid = true;
+                _exeCacheCustomDir = normalizedCustom;
+                _exeCacheResult = found;
+            }
+            return found;
+        }
+
+        private static string FindExecutablePathUncached(string customDir)
         {
             List<string> candidateDirs = new List<string>();
 
@@ -79,12 +115,6 @@ namespace ProxyLauncher
                 }
             }
 
-            string regDir = FindInstallDirFromRegistry();
-            if (!string.IsNullOrEmpty(regDir))
-            {
-                candidateDirs.Add(regDir);
-            }
-
             HashSet<string> checkedDirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             for (int i = 0; i < candidateDirs.Count; i++)
             {
@@ -98,6 +128,22 @@ namespace ProxyLauncher
                 if (File.Exists(cliPath) && File.Exists(dllPath))
                 {
                     return cliPath;
+                }
+            }
+
+            // Slow fallback: only scan Windows Uninstall registry if not found in standard/PATH locations
+            string regDir = FindInstallDirFromRegistry();
+            if (!string.IsNullOrEmpty(regDir))
+            {
+                string stdDir = ProxyURLParser.StandardizePath(regDir);
+                if (checkedDirs.Add(stdDir))
+                {
+                    string cliPath = Path.Combine(stdDir, "ProxyBridge_CLI.exe");
+                    string dllPath = Path.Combine(stdDir, "ProxyBridgeCore.dll");
+                    if (File.Exists(cliPath) && File.Exists(dllPath))
+                    {
+                        return cliPath;
+                    }
                 }
             }
 
