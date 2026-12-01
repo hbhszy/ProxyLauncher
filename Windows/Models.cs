@@ -253,6 +253,7 @@ namespace ProxyLauncher
         public string ExecutableName { get; set; }
         public string ShortcutPath { get; set; }
         public string IconSourcePath { get; set; }
+        public string IconSourcePathLight { get; set; }
         public string Aumid { get; set; }
         public string PackageName { get; set; }
         public bool IsChromiumBased { get; set; }
@@ -262,6 +263,15 @@ namespace ProxyLauncher
         public bool IsRunning { get; set; }
         public bool IsProxiedByUs { get; set; }
         public bool IsProxyBridgeSelected { get; set; }
+
+        public string GetIconSourcePath(bool isDarkTheme)
+        {
+            if (!isDarkTheme && !string.IsNullOrEmpty(IconSourcePathLight))
+            {
+                return IconSourcePathLight;
+            }
+            return IconSourcePath;
+        }
     }
 
     public sealed class ProxyStatus

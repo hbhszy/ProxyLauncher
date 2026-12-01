@@ -300,6 +300,7 @@ namespace ProxyLauncher
             public string DisplayName;
             public string ShortcutPath;
             public string IconPath;
+            public string IconPathLight;
             public string Aumid;
             public string PackageName;
             public bool IsCustom;
@@ -394,6 +395,7 @@ namespace ProxyLauncher
                 entry.ExecutableName = exeName;
                 entry.ShortcutPath = item.ShortcutPath ?? "";
                 entry.IconSourcePath = !string.IsNullOrEmpty(item.IconPath) ? item.IconPath : item.ExePath;
+                entry.IconSourcePathLight = !string.IsNullOrEmpty(item.IconPathLight) ? item.IconPathLight : entry.IconSourcePath;
                 entry.Aumid = item.Aumid ?? "";
                 entry.PackageName = item.PackageName ?? "";
                 entry.IsChromiumBased = isChromium;
@@ -752,10 +754,11 @@ namespace ProxyLauncher
                     ? (pkgFamilyName + "!" + appId)
                     : "";
 
-                // Prefer official MSIX square logo PNG if available, otherwise fall back to exe icon
+                // Prefer official MSIX square logo PNG (theme-aware: lightunplated for light mode, unplated for dark mode)
                 string logoRel = veEl.GetAttribute("Square44x44Logo");
                 if (string.IsNullOrWhiteSpace(logoRel)) logoRel = veEl.GetAttribute("Square150x150Logo");
-                string resolvedLogo = ResolveMsixLogoPath(rootFolder, logoRel);
+                string resolvedLogoDark = ResolveMsixLogoPath(rootFolder, logoRel, true);
+                string resolvedLogoLight = ResolveMsixLogoPath(rootFolder, logoRel, false);
 
                 if (!discovered.ContainsKey(fullExe))
                 {
@@ -764,7 +767,8 @@ namespace ProxyLauncher
                         ExePath = fullExe,
                         DisplayName = displayName,
                         ShortcutPath = "",
-                        IconPath = resolvedLogo ?? fullExe,
+                        IconPath = resolvedLogoDark ?? fullExe,
+                        IconPathLight = resolvedLogoLight ?? resolvedLogoDark ?? fullExe,
                         Aumid = aumid,
                         PackageName = pkgName,
                         IsCustom = false,
@@ -787,7 +791,7 @@ namespace ProxyLauncher
             return null;
         }
 
-        private static string ResolveMsixLogoPath(string rootFolder, string relLogo)
+        private static string ResolveMsixLogoPath(string rootFolder, string relLogo, bool darkTheme)
         {
             if (string.IsNullOrWhiteSpace(relLogo)) return null;
             string cleanRel = relLogo.Replace('/', '\\').TrimStart('\\');
@@ -797,10 +801,17 @@ namespace ProxyLauncher
             string ext = Path.GetExtension(baseFull);
             if (string.IsNullOrEmpty(dir) || !Directory.Exists(dir)) return null;
 
+            string primarySuffix = darkTheme ? "_altform-unplated" : "_altform-lightunplated";
+            string fallbackSuffix = darkTheme ? "_altform-lightunplated" : "_altform-unplated";
+
             string[] candidates = new string[]
             {
-                Path.Combine(dir, stem + ".targetsize-96_altform-unplated" + ext),
-                Path.Combine(dir, stem + ".targetsize-48_altform-unplated" + ext),
+                Path.Combine(dir, stem + ".targetsize-96" + primarySuffix + ext),
+                Path.Combine(dir, stem + ".targetsize-48" + primarySuffix + ext),
+                Path.Combine(dir, stem + ".targetsize-256" + primarySuffix + ext),
+                Path.Combine(dir, stem + ".targetsize-96" + fallbackSuffix + ext),
+                Path.Combine(dir, stem + ".targetsize-48" + fallbackSuffix + ext),
+                Path.Combine(dir, stem + ".targetsize-256" + fallbackSuffix + ext),
                 Path.Combine(dir, stem + ".targetsize-96" + ext),
                 Path.Combine(dir, stem + ".targetsize-48" + ext),
                 Path.Combine(dir, stem + ".scale-200" + ext),

@@ -1267,7 +1267,7 @@ namespace ProxyLauncher
             };
 
             Grid iconHost = new Grid { Width = 48, Height = 48 };
-            BitmapSource iconSrc = IconCache.Shared.GetIcon(entry.IconSourcePath, !colorIcon);
+            BitmapSource iconSrc = IconCache.Shared.GetIcon(entry.GetIconSourcePath(_palette.IsDark), !colorIcon);
             Image img = new Image();
             img.Source = iconSrc;
             img.Width = 44;
@@ -1684,7 +1684,7 @@ namespace ProxyLauncher
             Grid iconHost = new Grid { Width = 46, Height = 46 };
             Image img = new Image
             {
-                Source = IconCache.Shared.GetIcon(entry.IconSourcePath, false),
+                Source = IconCache.Shared.GetIcon(entry.GetIconSourcePath(_palette.IsDark), false),
                 Width = 40,
                 Height = 40
             };
