@@ -236,6 +236,7 @@ final class ProxyBridgeController {
         let lowerName = entry.name.lowercased()
         if entry.isAntigravity {
             add("language_server")
+            add("agy")
         } else if lowerId == "com.google.geminimacos" || lowerName == "gemini" {
             add("GeminiAppLauncher")
         } else if lowerId == "com.apple.safari" {

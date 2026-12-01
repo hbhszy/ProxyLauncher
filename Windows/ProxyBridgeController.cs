@@ -260,6 +260,7 @@ namespace ProxyLauncher
             if (entry.IsAntigravity)
             {
                 add("*language_server*");
+                add("agy.exe");
             }
             else if (lowerExe == "chrome.exe")
             {
