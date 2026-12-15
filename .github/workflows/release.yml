@@ -25,7 +25,7 @@ jobs:
     runs-on: windows-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Resolve version
         id: meta
@@ -64,17 +64,17 @@ jobs:
           Compress-Archive -Path "$stage\*" -DestinationPath "dist\ProxyLauncher-$ver-windows-x64.zip" -Force
 
       - name: Upload Windows artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: windows-dist
           path: dist/*
 
   build-macos:
     name: Build macOS (Universal)
-    runs-on: macos-14
+    runs-on: macos-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Resolve version
         id: meta
@@ -116,7 +116,7 @@ jobs:
           ditto -c -k --sequesterRsrc "${STAGE}" "dist/ProxyLauncher-${VER}-macos-universal.zip"
 
       - name: Upload macOS artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: macos-dist
           path: dist/*
@@ -130,7 +130,7 @@ jobs:
       contents: write
     steps:
       - name: Download all artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: release-assets
           merge-multiple: true
