@@ -624,21 +624,62 @@ enum AppLauncher {
 }
 
 enum LaunchAtLoginManager {
-    private static let label = "com.proxylauncher.app"
+    private static var label: String {
+        Bundle.main.bundleIdentifier ?? "com.proxylauncher.app"
+    }
 
-    private static var plistURL: URL {
+    private static var allKnownLabels: [String] {
+        let list = [label, "com.proxylauncher.app", "com.proxylauncher.app"]
+        var seen = Set<String>()
+        return list.filter { seen.insert($0).inserted }
+    }
+
+    private static func plistURL(for agentLabel: String) -> URL {
         URL(fileURLWithPath: NSHomeDirectory())
-            .appendingPathComponent("Library/LaunchAgents/\(label).plist")
+            .appendingPathComponent("Library/LaunchAgents/\(agentLabel).plist")
     }
 
     static var isEnabled: Bool {
-        FileManager.default.fileExists(atPath: plistURL.path)
+        let fm = FileManager.default
+        return allKnownLabels.contains { fm.fileExists(atPath: plistURL(for: $0).path) }
+    }
+
+    static var isRunningFromInstalledLocation: Bool {
+        let bundlePath = Bundle.main.bundleURL.standardizedFileURL.path
+        let userApps = URL(fileURLWithPath: NSHomeDirectory())
+            .appendingPathComponent("Applications/ProxyLauncher.app").standardizedFileURL.path
+        return bundlePath == "/Applications/ProxyLauncher.app" || bundlePath == userApps
+    }
+
+    /// 如果已开启开机自启且当前运行于标准安装路径，自动校准旧路径/旧 label 并补充 --minimized
+    static func syncPathIfInstalled() {
+        guard isEnabled, isRunningFromInstalledLocation else { return }
+        let fm = FileManager.default
+        let currentURL = plistURL(for: label)
+        let currentExec = Bundle.main.executablePath ?? "/Applications/ProxyLauncher.app/Contents/MacOS/ProxyLauncher"
+
+        let hasLegacyOnly = allKnownLabels.contains { $0 != label && fm.fileExists(atPath: plistURL(for: $0).path) }
+        var needsRewrite = hasLegacyOnly || !fm.fileExists(atPath: currentURL.path)
+
+        if !needsRewrite,
+           let data = try? Data(contentsOf: currentURL),
+           let dict = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any],
+           let args = dict["ProgramArguments"] as? [String] {
+            if args.first != currentExec || !args.contains("--minimized") {
+                needsRewrite = true
+            }
+        }
+
+        if needsRewrite {
+            _ = setEnabled(true)
+        }
     }
 
     static func setEnabled(_ enabled: Bool) -> Result<Void, Error> {
         let fm = FileManager.default
+        let targetURL = plistURL(for: label)
         if enabled {
-            let dir = plistURL.deletingLastPathComponent()
+            let dir = targetURL.deletingLastPathComponent()
             do {
                 if !fm.fileExists(atPath: dir.path) {
                     try fm.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -646,20 +687,31 @@ enum LaunchAtLoginManager {
                 let execPath = Bundle.main.executablePath ?? "/Applications/ProxyLauncher.app/Contents/MacOS/ProxyLauncher"
                 let plist: [String: Any] = [
                     "Label": label,
-                    "ProgramArguments": [execPath],
+                    "ProgramArguments": [execPath, "--minimized"],
                     "RunAtLoad": true,
                     "KeepAlive": false
                 ]
                 let data = try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
-                try data.write(to: plistURL, options: .atomic)
+                try data.write(to: targetURL, options: .atomic)
+
+                // 清理旧版本不同 Bundle ID 留下的重复 LaunchAgent
+                for oldLabel in allKnownLabels where oldLabel != label {
+                    let oldURL = plistURL(for: oldLabel)
+                    if fm.fileExists(atPath: oldURL.path) {
+                        try? fm.removeItem(at: oldURL)
+                    }
+                }
                 return .success(())
             } catch {
                 return .failure(error)
             }
         } else {
             do {
-                if fm.fileExists(atPath: plistURL.path) {
-                    try fm.removeItem(at: plistURL)
+                for known in allKnownLabels {
+                    let url = plistURL(for: known)
+                    if fm.fileExists(atPath: url.path) {
+                        try fm.removeItem(at: url)
+                    }
                 }
                 return .success(())
             } catch {

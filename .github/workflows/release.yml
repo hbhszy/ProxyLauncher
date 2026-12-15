@@ -1,0 +1,182 @@
+name: Build & Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version number (e.g. 1.1.0). Leave empty to use 1.1.0.'
+        required: false
+        default: '1.1.0'
+      publish_release:
+        description: 'Create or update GitHub Release for this build'
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows:
+    name: Build Windows (x64)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve version
+        id: meta
+        shell: pwsh
+        run: |
+          if ("${{ github.ref_type }}" -eq "tag") {
+            $tag = "${{ github.ref_name }}"
+            $ver = $tag.TrimStart('v', 'V')
+          } else {
+            $ver = "${{ inputs.version }}".Trim().TrimStart('v', 'V')
+            if ([string]::IsNullOrWhiteSpace($ver)) { $ver = "1.1.0" }
+            $tag = "v$ver"
+          }
+          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Build Windows binary
+        shell: pwsh
+        run: |
+          .\build.ps1 -NoInstall -Version "${{ steps.meta.outputs.version }}"
+
+      - name: Package Windows release artifacts
+        shell: pwsh
+        run: |
+          $ver = "${{ steps.meta.outputs.version }}"
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+
+          $standaloneExe = "dist\ProxyLauncher-$ver-windows-x64.exe"
+          Copy-Item -Force "build\ProxyLauncher.exe" $standaloneExe
+
+          $stage = "build\win-zip-stage"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item -Force "build\ProxyLauncher.exe" "$stage\ProxyLauncher.exe"
+          Copy-Item -Force "uninstall.ps1" "$stage\uninstall.ps1"
+          Copy-Item -Force "uninstall.cmd" "$stage\uninstall.cmd"
+          Compress-Archive -Path "$stage\*" -DestinationPath "dist\ProxyLauncher-$ver-windows-x64.zip" -Force
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-dist
+          path: dist/*
+
+  build-macos:
+    name: Build macOS (Universal)
+    runs-on: macos-14
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve version
+        id: meta
+        shell: bash
+        run: |
+          if [[ "${{ github.ref_type }}" == "tag" ]]; then
+            TAG="${{ github.ref_name }}"
+            VER="${TAG#v}"
+            VER="${VER#V}"
+          else
+            VER="${{ inputs.version }}"
+            VER="${VER#v}"
+            VER="${VER#V}"
+            VER="${VER:-1.1.0}"
+            TAG="v${VER}"
+          fi
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Build macOS Universal app & DMG
+        shell: bash
+        run: |
+          chmod +x build.sh uninstall.sh
+          ./build.sh --no-install --universal --dmg --version "${{ steps.meta.outputs.version }}"
+
+      - name: Package macOS release artifacts
+        shell: bash
+        run: |
+          VER="${{ steps.meta.outputs.version }}"
+          mkdir -p dist
+          cp "build/ProxyLauncher-${VER}-macos-universal.dmg" "dist/"
+
+          STAGE="build/macos-zip-stage"
+          rm -rf "${STAGE}"
+          mkdir -p "${STAGE}"
+          cp -R "build/ProxyLauncher.app" "${STAGE}/"
+          cp "uninstall.sh" "${STAGE}/"
+          chmod +x "${STAGE}/uninstall.sh"
+          ditto -c -k --sequesterRsrc "${STAGE}" "dist/ProxyLauncher-${VER}-macos-universal.zip"
+
+      - name: Upload macOS artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-dist
+          path: dist/*
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [build-windows, build-macos]
+    if: github.ref_type == 'tag' || inputs.publish_release == true
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA-256 checksums
+        shell: bash
+        run: |
+          cd release-assets
+          sha256sum ProxyLauncher-* > checksums-sha256.txt
+          cat checksums-sha256.txt
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          if [[ "${{ github.ref_type }}" == "tag" ]]; then
+            TAG="${{ github.ref_name }}"
+          else
+            VER="${{ inputs.version }}"
+            VER="${VER#v}"
+            VER="${VER#V}"
+            TAG="v${VER:-1.1.0}"
+          fi
+
+          cat > release-notes.md <<'EOF'
+          ## 安装指南
+
+          ### Windows (64-bit)
+          - 下载 `ProxyLauncher-*-windows-x64.exe` **双击即用**（约 250 KB，免安装运行时）。
+          - 如需加入开始菜单和系统「已安装的应用」列表，在应用 **设置页** 点击 **「安装到本机」** 即可一键完成；卸载支持直接在 Windows「设置 → 应用 → 已安装的应用」或应用设置页中卸载。
+          - 推荐安装 [ProxyBridge](https://github.com/InterceptSuite/ProxyBridge/releases)（Windows `ProxyBridge-Setup-X.X.X.exe` v4.0+）开启免 TUN 系统级进程分流。
+
+          ### macOS (Apple Silicon & Intel Universal)
+          - 下载 `ProxyLauncher-*-macos-universal.dmg`，打开后将 `ProxyLauncher.app` 拖入 **Applications**。
+          - 由于应用使用 ad-hoc 签名未经过 Apple 公证，首次打开如遇“无法验证开发者/已损坏”提示，请在终端执行一次：
+            ```bash
+            xattr -cr /Applications/ProxyLauncher.app
+            ```
+          - 推荐安装 [ProxyBridge](https://github.com/InterceptSuite/ProxyBridge/releases)（macOS v4.1.3+），首次安装后打开一次并在「系统设置 → 隐私与安全性」允许其网络扩展。
+          EOF
+
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" release-assets/* --clobber
+          else
+            gh release create "${TAG}" release-assets/* \
+              --title "ProxyLauncher ${TAG}" \
+              --notes-file release-notes.md
+          fi

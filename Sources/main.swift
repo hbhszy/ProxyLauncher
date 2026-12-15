@@ -12,10 +12,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
     private var sigtermSource: DispatchSourceSignal?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        // 单实例保护：防止菜单栏出现重复图标
-        if let bundleId = Bundle.main.bundleIdentifier {
-            let others = NSRunningApplication.runningApplications(withBundleIdentifier: bundleId)
-                .filter { $0.processIdentifier != ProcessInfo.processInfo.processIdentifier }
+        let startMinimized = CommandLine.arguments.contains("--minimized")
+            || CommandLine.arguments.contains("--silent")
+
+        // 单实例保护：防止菜单栏出现重复图标（兼容旧版 Bundle ID 平滑升级）
+        let knownIds = Set([
+            Bundle.main.bundleIdentifier,
+            "com.proxylauncher.app",
+            "com.proxylauncher.app"
+        ].compactMap { $0 })
+        let myPid = ProcessInfo.processInfo.processIdentifier
+        for bid in knownIds {
+            let others = NSRunningApplication.runningApplications(withBundleIdentifier: bid)
+                .filter { $0.processIdentifier != myPid }
             if !others.isEmpty {
                 NSApp.terminate(nil)
                 return
@@ -83,9 +92,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
             }
         }
 
-        // 启动后短暂延迟自动弹出一次弹窗，方便用户直接看到并开始使用
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
-            self?.showPopover()
+        // 正常手动启动后短暂延迟自动弹出一次弹窗；开机自启（--minimized）时静默驻留菜单栏
+        if !startMinimized {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+                self?.showPopover()
+            }
         }
     }
 

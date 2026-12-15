@@ -198,8 +198,51 @@ final class ProxyBridgeController {
         fileLogger.clear()
     }
 
+    static func findExecutablePath(customDir: String = "") -> String? {
+        let fm = FileManager.default
+        var candidates: [String] = []
+
+        let trimmed = customDir.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty {
+            let expanded = (trimmed as NSString).expandingTildeInPath
+            let url = URL(fileURLWithPath: expanded).standardizedFileURL
+            if url.pathExtension.lowercased() == "app" {
+                candidates.append(url.appendingPathComponent("Contents/MacOS/ProxyBridge").path)
+            } else {
+                candidates.append(url.path)
+                candidates.append(url.appendingPathComponent("ProxyBridge.app/Contents/MacOS/ProxyBridge").path)
+                candidates.append(url.appendingPathComponent("Contents/MacOS/ProxyBridge").path)
+                candidates.append(url.appendingPathComponent("ProxyBridge").path)
+            }
+        }
+
+        candidates.append(executablePath)
+        let userAppsExec = URL(fileURLWithPath: NSHomeDirectory())
+            .appendingPathComponent("Applications/ProxyBridge.app/Contents/MacOS/ProxyBridge").path
+        candidates.append(userAppsExec)
+
+        if let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleIdentifier) {
+            candidates.append(appURL.appendingPathComponent("Contents/MacOS/ProxyBridge").path)
+        }
+
+        var seen = Set<String>()
+        for path in candidates {
+            let std = URL(fileURLWithPath: path).standardizedFileURL.path
+            guard seen.insert(std).inserted else { continue }
+            var isDir: ObjCBool = false
+            if fm.fileExists(atPath: std, isDirectory: &isDir), !isDir.boolValue, fm.isExecutableFile(atPath: std) {
+                return std
+            }
+        }
+        return nil
+    }
+
+    static func isInstalled(customDir: String) -> Bool {
+        findExecutablePath(customDir: customDir) != nil
+    }
+
     static var isInstalled: Bool {
-        FileManager.default.isExecutableFile(atPath: executablePath)
+        findExecutablePath(customDir: "") != nil
     }
 
     /// 为指定应用自动推导精准的 ProxyBridge 匹配模式（Bundle ID + 进程名 + 完整路径通配符）
@@ -362,7 +405,7 @@ final class ProxyBridgeController {
     }
 
     func apply(config: ProxyConfig, selectedApps: [AppEntry]) async {
-        guard Self.isInstalled else {
+        guard let execPath = Self.findExecutablePath(customDir: config.proxyBridgeCustomDir) else {
             onStateChanged?(.notInstalled)
             return
         }
@@ -390,7 +433,7 @@ final class ProxyBridgeController {
         }
 
         let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: Self.executablePath)
+        proc.executableURL = URL(fileURLWithPath: execPath)
         proc.arguments = ["--cli", "--profile", "-", "--verbose", "3"]
 
         var cleanEnv = ProcessInfo.processInfo.environment

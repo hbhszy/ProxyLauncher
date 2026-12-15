@@ -30,6 +30,7 @@ struct PopoverRootView: View {
         .onChange(of: vm.managedApps.count) { _ in vm.notifyPreferredSize() }
         .onChange(of: vm.pbState) { _ in vm.notifyPreferredSize() }
         .onChange(of: vm.activeTunAdapterName) { _ in vm.notifyPreferredSize() }
+        .onChange(of: vm.isProxyBridgeBannerDismissed) { _ in vm.notifyPreferredSize() }
         .onChange(of: vm.pendingAlert?.id) { _ in vm.notifyPreferredSize() }
         .onAppear { vm.notifyPreferredSize() }
     }
@@ -67,6 +68,61 @@ private struct MinimalHomeView: View {
                     .lineLimit(1)
                     .truncationMode(.tail)
                     Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(Color.orange.opacity(0.08))
+                Divider()
+            }
+
+            if vm.showProxyBridgeInstallBanner {
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(Color.accentColor)
+                        .frame(width: 6, height: 6)
+                    Text("未装 ProxyBridge（仅环境变量模式）")
+                        .font(.system(size: 11))
+                        .foregroundColor(.primary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    Spacer(minLength: 0)
+                    Button("去安装") {
+                        vm.activeScreen = .settings
+                    }
+                    .controlSize(.mini)
+                    .buttonStyle(.borderedProminent)
+                    Button {
+                        vm.dismissProxyBridgeBanner()
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundColor(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .help("本次隐藏提示")
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(Color.primary.opacity(0.04))
+                Divider()
+            }
+
+            if case .waitingApproval = vm.pbState, vm.isProxyBridgeInstalled && vm.config.proxyBridgeEnabled {
+                HStack(spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 11))
+                        .foregroundColor(.orange)
+                    Text("需在系统设置允许 ProxyBridge 网络扩展")
+                        .font(.system(size: 11))
+                        .foregroundColor(.primary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    Spacer(minLength: 0)
+                    Button("系统设置") {
+                        vm.openNetworkExtensionSettings()
+                    }
+                    .controlSize(.mini)
+                    .buttonStyle(.borderedProminent)
                 }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 6)
@@ -831,7 +887,7 @@ private struct GlobalSettingsView: View {
                         VStack(alignment: .leading, spacing: 6) {
                             Text("未检测到 ProxyBridge（当前使用环境变量模式）")
                                 .font(.system(size: 11.5, weight: .semibold))
-                            Text("安装 macOS 版 ProxyBridge 后可按进程透明接管任意桌面软件流量，免开 Clash TUN。")
+                            Text("推荐安装 macOS 版 ProxyBridge v4.1.3+，首次安装后需打开一次并在「系统设置 → 隐私与安全性」启用网络扩展。")
                                 .font(.system(size: 11))
                                 .foregroundColor(.secondary)
                                 .fixedSize(horizontal: false, vertical: true)
@@ -841,6 +897,12 @@ private struct GlobalSettingsView: View {
                                 }
                                 .controlSize(.small)
                                 .buttonStyle(.borderedProminent)
+
+                                Button("指定路径...") {
+                                    vm.pickProxyBridgeApp()
+                                }
+                                .controlSize(.small)
+                                .buttonStyle(.bordered)
 
                                 Button("重新检测") {
                                     vm.recheckProxyBridgeInstallation()

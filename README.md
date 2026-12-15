@@ -13,11 +13,12 @@
 - **直觉操作**：
   - **左键单击图标**：启动应用或切换至前台；
   - **右键单击图标**：开启/暂停代理、重启应用、退出应用、单应用规则配置、移出列表；
-  - **顶部总开关**：一键启停 ProxyBridge 系统级分流（需要临时开启 Clash TUN 时先关闭此开关即可防冲突）。
+  - **顶部总开关**：一键启停 ProxyBridge 系统级分流（开启 Clash TUN 时自动暂停防冲突，TUN 关闭后可自动恢复）。
 - **零手写规则**：
   - **macOS**：添加任意 `.app` 后自动生成 `/Applications/xxx.app/*`、`CFBundleIdentifier`、主可执行文件名及常见 Helper 规则；
   - **Windows**：自动扫描开始菜单、桌面、用户程序目录以及 **MSIX / Microsoft Store 打包应用**（如 Claude、ChatGPT 等），智能识别 Squirrel（如 Discord）及多进程应用，自动生成独立安装目录通配符（如 `<AppDir>\*`）与跨盘符跨版本 MSIX 通配符（如 `*\WindowsApps\Claude_*\*`），并自动兜底放行 `127.0.0.1 / ::1` 与内网网段。
-- **Windows 权限安全设计**：
+- **Windows 权限与安装体验设计**：
+  - 单文件原生 `.exe`（约 250 KB），下载即可便携运行，也可在设置页一键「安装到本机」或接入系统「设置 → 应用」原生卸载；
   - 检测到已安装并启用 ProxyBridge（WinDivert 内核驱动）时，启动自动弹出 UAC 授权确认，取消则平滑降级为普通权限环境变量模式；
   - 以管理员运行时，从面板启动目标桌面软件会**自动降权**回普通桌面用户（通过 Explorer Shell Token），避免目标软件继承管理员权限导致拖放失效等问题；
   - 开启「开机自动启动」时，管理员模式下自动注册最高权限登录计划任务，开机静默驻留托盘且**免 UAC 弹窗**；
@@ -26,29 +27,62 @@
 
 ---
 
-## Windows 使用指南
+## 快速安装（推荐）
+
+前往本仓库 **Releases** 页面直接下载预编译安装包（推送 `v*` Tag 自动构建发布）：
+
+- **Windows (64 位)**：下载 `ProxyLauncher-*-windows-x64.exe` **双击即用**。如需固定到开始菜单与系统应用列表，打开设置页点击 **「安装到本机」** 即可。
+- **macOS (Apple Silicon & Intel 通用版)**：下载 `ProxyLauncher-*-macos-universal.dmg`，拖入 **Applications**。因采用 ad-hoc 签名未公证，首次打开如遇安全拦截，执行一次：
+  ```bash
+  xattr -cr /Applications/ProxyLauncher.app
+  ```
+
+### 可选核心依赖：ProxyBridge（强烈推荐）
+
+ProxyLauncher 开箱即支持环境变量兜底模式；安装 **ProxyBridge** 后可解锁系统级按进程透明分流（应用主界面与设置页均提供一键跳转和检测）：
+
+- **Windows**：安装 [ProxyBridge](https://github.com/InterceptSuite/ProxyBridge/releases)（`ProxyBridge-Setup-X.X.X.exe` **v4.0+**），自动从默认路径 / `PATH` / 注册表检测，也可在设置页手动指定目录。
+- **macOS**：安装 [ProxyBridge](https://github.com/InterceptSuite/ProxyBridge/releases)（**v4.1.3+**），首次安装后需打开 `ProxyBridge.app` 一次并在「系统设置 → 隐私与安全性」中允许其网络扩展。支持 `/Applications`、`~/Applications` 及自定义路径。
+
+---
+
+## Windows 源码构建与卸载
 
 ### 环境要求
 
 - Windows 10 / Windows 11（64 位）
-- **无需安装任何额外 SDK / 运行时**（直接调用系统内置 `.NET Framework 4.x csc.exe` 编译原生 WPF 独立 `.exe`，约 200 KB）
-- 推荐安装 [ProxyBridge](https://github.com/InterceptSuite/ProxyBridge/releases)（Windows `ProxyBridge-Setup-X.X.X.exe` v4.0+），自动从默认路径 / `PATH` / 注册表检测，也可在设置页手动指定路径
+- **无需安装任何额外 SDK / 运行时**（直接调用系统内置 `.NET Framework 4.x csc.exe` 编译原生 WPF 独立 `.exe`）
 
-### 构建与安装
+### 一键构建与安装
 
-在 PowerShell 中执行：
+方式一（推荐，自动绕过 PowerShell 执行策略限制）：直接**双击 `install.cmd`**，或在命令行运行：
 
-```powershell
-.\build.ps1
+```cmd
+install.cmd
 ```
 
-脚本会自动生成多分辨率 `AppIcon.ico`、编译原生 x64 WPF 二进制，并安装到 `%LOCALAPPDATA%\Programs\ProxyLauncher\ProxyLauncher.exe` 同时创建开始菜单快捷方式。
-
-如需仅编译到 `build\ProxyLauncher.exe` 不安装：
+方式二（PowerShell）：
 
 ```powershell
-.\build.ps1 -NoInstall
+powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1
 ```
+
+脚本会自动生成多分辨率 `AppIcon.ico`、编译原生 x64 WPF 二进制、优雅关闭正在运行的旧实例（即便处于管理员提权态）、安装到 `%LOCALAPPDATA%\Programs\ProxyLauncher\ProxyLauncher.exe`、创建开始菜单快捷方式、注册系统「已安装的应用」卸载入口，并自动启动新版本。
+
+常用参数：
+
+```powershell
+.\build.ps1 -NoInstall      # 仅编译到 build\ProxyLauncher.exe 不安装
+.\build.ps1 -NoLaunch       # 安装但不自动启动
+```
+
+### 卸载（Windows）
+
+支持以下任一方式，均会优雅退出进程、清理开始菜单快捷方式、注册表与管理员开机计划任务，并询问是否保留配置：
+
+1. Windows **「设置 → 应用 → 已安装的应用」** 中找到 **ProxyLauncher** 点击卸载；
+2. 打开 ProxyLauncher **设置页** → 点击底部 **「卸载...」**；
+3. 双击仓库中的 `uninstall.cmd`（或命令行运行 `powershell -ExecutionPolicy Bypass -File .\uninstall.ps1 [-Quiet] [-PurgeConfig]`）。
 
 ### 配置文件（Windows）
 
@@ -58,27 +92,35 @@
 
 ---
 
-## macOS 使用指南
+## macOS 源码构建与卸载
 
 ### 环境要求
 
 - macOS 13.0+（Apple Silicon / Intel）
-- Xcode Command Line Tools（`swiftc`）
-- 推荐安装 [ProxyBridge](https://github.com/InterceptSuite/ProxyBridge)（macOS v4.1.3+）并启用其系统网络扩展
+- Xcode Command Line Tools（如未安装，运行 `xcode-select --install`）
 
-### 构建与安装
+### 一键构建与安装
 
 ```bash
-chmod +x build.sh
+chmod +x build.sh uninstall.sh
 ./build.sh
 ```
 
-脚本会自动编译原生 Swift/SwiftUI 二进制、生成 `AppIcon.icns`、执行 ad-hoc 签名并安装到 `/Applications/ProxyLauncher.app`。
+脚本会自动检查构建环境、编译原生 Swift/SwiftUI 二进制、生成 `AppIcon.icns`、执行 ad-hoc 签名、优雅退出旧实例、安装到 `/Applications/ProxyLauncher.app`（若无 `/Applications` 写权限则自动回退 `~/Applications/ProxyLauncher.app`）并自动启动新版本。
 
-如需仅编译不安装到 `/Applications`：
+常用参数：
 
 ```bash
-./build.sh --no-install
+./build.sh --no-install             # 仅编译到 build/ProxyLauncher.app
+./build.sh --no-launch              # 安装但不自动启动
+./build.sh --universal --dmg        # 编译通用二进制并生成拖拽安装 .dmg
+```
+
+### 卸载（macOS）
+
+```bash
+./uninstall.sh                  # 交互式卸载（清理 .app 与 LaunchAgents 自启项，询问是否删配置）
+./uninstall.sh -y --purge-config # 静默彻底卸载并删除所有配置与日志
 ```
 
 ### 配置文件（macOS）
@@ -92,8 +134,12 @@ chmod +x build.sh
 
 ```text
 ProxyLauncher/
-├── Sources/      # macOS 原生 Swift / SwiftUI 源码
-├── build.sh      # macOS 一键构建与安装脚本
-├── Windows/      # Windows 原生 C# / WPF 源码（零第三方依赖）
-└── build.ps1     # Windows 一键构建与安装脚本
+├── .github/workflows/release.yml  # 双端自动构建与 GitHub Releases 发布
+├── Sources/                       # macOS 原生 Swift / SwiftUI 源码
+├── build.sh                       # macOS 一键构建、安装与 DMG 打包脚本
+├── uninstall.sh                   # macOS 一键卸载脚本
+├── Windows/                       # Windows 原生 C# / WPF 源码（零第三方依赖）
+├── build.ps1                      # Windows 一键构建与安装脚本
+├── install.cmd                    # Windows 双击安装入口（免执行策略配置）
+├── uninstall.ps1 / uninstall.cmd  # Windows 一键卸载脚本
 ```

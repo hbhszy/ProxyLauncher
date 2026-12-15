@@ -36,8 +36,9 @@ final class AppViewModel: ObservableObject {
     @Published var launchAtLogin: Bool = LaunchAtLoginManager.isEnabled
 
     // ProxyBridge 引擎状态与实时日志
-    @Published var pbState: ProxyBridgeEngineState = ProxyBridgeController.isInstalled ? .stopped : .notInstalled
+    @Published var pbState: ProxyBridgeEngineState = .notInstalled
     @Published var pbLogs: [ProxyBridgeLogLine] = []
+    @Published var isProxyBridgeBannerDismissed: Bool = false
     // Clash / 代理 TUN 冲突监控状态
     @Published var activeTunAdapterName: String? = nil
     private(set) var pausedByTunConflict: Bool = false
@@ -63,7 +64,11 @@ final class AppViewModel: ObservableObject {
     private var networkMonitor: NetworkChangeMonitor?
 
     var isProxyBridgeInstalled: Bool {
-        ProxyBridgeController.isInstalled
+        ProxyBridgeController.isInstalled(customDir: config.proxyBridgeCustomDir)
+    }
+
+    var showProxyBridgeInstallBanner: Bool {
+        !isProxyBridgeInstalled && !isProxyBridgeBannerDismissed
     }
 
     var preferredPopoverSize: NSSize {
@@ -75,19 +80,24 @@ final class AppViewModel: ObservableObject {
             let visibleRows = min(rows, 3)
             let headerHeight: CGFloat = 50
             let tunExtra: CGFloat = activeTunAdapterName != nil ? 38 : 0
+            let pbInstallExtra: CGFloat = showProxyBridgeInstallBanner ? 38 : 0
+            let approvalExtra: CGFloat = {
+                if case .waitingApproval = pbState, isProxyBridgeInstalled && config.proxyBridgeEnabled { return 40 }
+                return 0
+            }()
             let errorExtra: CGFloat = {
                 if case .error = pbState, isProxyBridgeInstalled && config.proxyBridgeEnabled { return 42 }
                 return 0
             }()
             let alertExtra: CGFloat = pendingAlert != nil ? 62 : 0
             let gridHeight: CGFloat = CGFloat(visibleRows) * 82 + 20
-            return NSSize(width: 320, height: headerHeight + tunExtra + errorExtra + alertExtra + gridHeight)
+            return NSSize(width: 320, height: headerHeight + tunExtra + pbInstallExtra + approvalExtra + errorExtra + alertExtra + gridHeight)
         case .addApps:
             return NSSize(width: 348, height: 420)
         case .logs:
             return NSSize(width: 320, height: 380)
         case .settings:
-            return NSSize(width: 316, height: isProxyBridgeInstalled ? 378 : 368)
+            return NSSize(width: 316, height: isProxyBridgeInstalled ? 378 : 396)
         case .appDetail:
             return NSSize(width: 316, height: isProxyBridgeInstalled ? 356 : 230)
         }
@@ -104,7 +114,7 @@ final class AppViewModel: ObservableObject {
         var loaded = store.load()
 
         // 首次升级适配 ProxyBridge 时，若本机已安装 Gemini / Antigravity 则自动默认勾选
-        if ProxyBridgeController.isInstalled && !loaded.proxyBridgeInitialized {
+        if ProxyBridgeController.isInstalled(customDir: loaded.proxyBridgeCustomDir) && !loaded.proxyBridgeInitialized {
             let fm = FileManager.default
             var defaults: [String] = []
             for candidate in ["/Applications/Gemini.app", "/Applications/Antigravity.app"] {
@@ -144,6 +154,9 @@ final class AppViewModel: ObservableObject {
         }
 
         self.config = loaded
+        self.pbState = ProxyBridgeController.isInstalled(customDir: loaded.proxyBridgeCustomDir) ? .stopped : .notInstalled
+        LaunchAtLoginManager.syncPathIfInstalled()
+        self.launchAtLogin = LaunchAtLoginManager.isEnabled
 
         pbController.onStateChanged = { [weak self] state in
             self?.pbState = state
@@ -172,7 +185,7 @@ final class AppViewModel: ObservableObject {
             }.value
             if let initialTun {
                 self.handleTunDetectionResult(initialTun, isInitialCheck: true)
-            } else if ProxyBridgeController.isInstalled && self.config.proxyBridgeEnabled {
+            } else if self.isProxyBridgeInstalled && self.config.proxyBridgeEnabled {
                 await self.applyProxyBridgeNow()
             }
         }
@@ -239,7 +252,7 @@ final class AppViewModel: ObservableObject {
 
     func onPopoverOpened() {
         syncRunningStates()
-        if !ProxyBridgeController.isInstalled {
+        if !isProxyBridgeInstalled {
             pbState = .notInstalled
         }
         checkTunConflict(isInitialCheck: false)
@@ -640,6 +653,54 @@ final class AppViewModel: ObservableObject {
         pbController.clearLogFile()
     }
 
+    func dismissProxyBridgeBanner() {
+        isProxyBridgeBannerDismissed = true
+        notifyPreferredSize()
+    }
+
+    func openNetworkExtensionSettings() {
+        let candidates = [
+            "x-apple.systempreferences:com.apple.preference.security?General",
+            "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension"
+        ]
+        for raw in candidates {
+            if let url = URL(string: raw), NSWorkspace.shared.open(url) {
+                return
+            }
+        }
+    }
+
+    func pickProxyBridgeApp() {
+        let pickAction = { [weak self] in
+            guard let self else { return }
+            let panel = NSOpenPanel()
+            panel.title = "选择 ProxyBridge.app 或所在目录"
+            panel.canChooseFiles = true
+            panel.canChooseDirectories = true
+            panel.allowsMultipleSelection = false
+            panel.treatsFilePackagesAsDirectories = false
+            panel.allowedContentTypes = [.applicationBundle, .folder]
+            panel.directoryURL = URL(fileURLWithPath: "/Applications")
+            NSApp.activate(ignoringOtherApps: true)
+            if panel.runModal() == .OK, let url = panel.url {
+                let picked = url.standardizedFileURL.path
+                if ProxyBridgeController.isInstalled(customDir: picked) {
+                    self.config.proxyBridgeCustomDir = picked
+                    self.saveConfig()
+                    self.recheckProxyBridgeInstallation()
+                } else {
+                    self.showToast(.warning, "所选路径中未找到 ProxyBridge.app")
+                }
+            }
+        }
+
+        if let runner = onRunModalPanel {
+            runner(pickAction)
+        } else {
+            pickAction()
+        }
+    }
+
     func openProxyBridgeDownloadPage() {
         if let url = URL(string: "https://github.com/InterceptSuite/ProxyBridge/releases") {
             NSWorkspace.shared.open(url)
@@ -647,7 +708,7 @@ final class AppViewModel: ObservableObject {
     }
 
     func recheckProxyBridgeInstallation() {
-        if ProxyBridgeController.isInstalled {
+        if isProxyBridgeInstalled {
             pbState = .stopped
             notifyPreferredSize()
             if config.proxyBridgeEnabled {
@@ -659,7 +720,7 @@ final class AppViewModel: ObservableObject {
         } else {
             pbState = .notInstalled
             notifyPreferredSize()
-            showToast(.warning, "仍未检测到 /Applications/ProxyBridge.app")
+            showToast(.warning, "仍未检测到 ProxyBridge.app，可点击「指定路径」手动选择")
         }
     }
 

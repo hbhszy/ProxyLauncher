@@ -1,5 +1,7 @@
 param(
-    [switch]$NoInstall
+    [switch]$NoInstall,
+    [switch]$NoLaunch,
+    [string]$Version = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -13,6 +15,15 @@ $IconPath = Join-Path $BuildDir "AppIcon.ico"
 $ManifestPath = Join-Path $WinSrcDir "app.manifest"
 $InstallDir = Join-Path $env:LOCALAPPDATA "Programs\$AppName"
 $InstallExe = Join-Path $InstallDir "$AppName.exe"
+
+Write-Host "==> Checking Windows build environment..."
+$FrameworkDir = Join-Path $env:WINDIR "Microsoft.NET\Framework64\v4.0.30319"
+$CscExe = Join-Path $FrameworkDir "csc.exe"
+$WpfDir = Join-Path $FrameworkDir "WPF"
+
+if (-not (Test-Path $CscExe)) {
+    throw "Built-in .NET Framework 4.x compiler (csc.exe) not found at: $CscExe"
+}
 
 Write-Host "==> Cleaning build directory..."
 if (Test-Path $BuildDir) {
@@ -121,17 +132,25 @@ $bw.Flush()
 $bw.Dispose()
 $icoStream.Dispose()
 
-Write-Host "==> Compiling Windows C# WPF binary..."
-$FrameworkDir = Join-Path $env:WINDIR "Microsoft.NET\Framework64\v4.0.30319"
-$CscExe = Join-Path $FrameworkDir "csc.exe"
-$WpfDir = Join-Path $FrameworkDir "WPF"
-
-if (-not (Test-Path $CscExe)) {
-    throw "Built-in .NET Framework csc.exe not found at: $CscExe"
+$AssemblyInfoFile = Join-Path $WinSrcDir "AssemblyInfo.cs"
+if (-not [string]::IsNullOrWhiteSpace($Version)) {
+    $cleanVer = $Version.Trim().TrimStart('v', 'V')
+    if ($cleanVer -match '^\d+\.\d+\.\d+(\.\d+)?$') {
+        $fourPart = if ($cleanVer.Split('.').Count -eq 3) { "$cleanVer.0" } else { $cleanVer }
+        $genAsm = Join-Path $BuildDir "AssemblyInfo.generated.cs"
+        $asmContent = (Get-Content -Raw -Path $AssemblyInfoFile) `
+            -replace 'AssemblyVersion\("[^"]+"\)', "AssemblyVersion(`"$fourPart`")" `
+            -replace 'AssemblyFileVersion\("[^"]+"\)', "AssemblyFileVersion(`"$fourPart`")"
+        [System.IO.File]::WriteAllText($genAsm, $asmContent, (New-Object System.Text.UTF8Encoding($false)))
+        $AssemblyInfoFile = $genAsm
+    } else {
+        Write-Warning "Ignoring invalid -Version format '$Version' (expected e.g. 1.1.0)"
+    }
 }
 
+Write-Host "==> Compiling Windows C# WPF binary..."
 $Sources = @(
-    (Join-Path $WinSrcDir "AssemblyInfo.cs"),
+    $AssemblyInfoFile,
     (Join-Path $WinSrcDir "Models.cs"),
     (Join-Path $WinSrcDir "Win32Interop.cs"),
     (Join-Path $WinSrcDir "Services.cs"),
@@ -171,32 +190,26 @@ $sizeKb = [Math]::Round((Get-Item $OutExe).Length / 1KB, 1)
 Write-Host "==> Built $OutExe ($sizeKb KB)"
 
 if (-not $NoInstall) {
-    Write-Host "==> Installing to $InstallExe..."
-    Get-Process -Name $AppName -ErrorAction SilentlyContinue | ForEach-Object {
-        try {
-            $_.CloseMainWindow() | Out-Null
-            if (-not $_.WaitForExit(1500)) { $_.Kill() }
-        } catch {}
+    Write-Host "==> Stopping any running instance and installing to $InstallExe..."
+    $installArgs = @("--install", "--quiet", "--no-launch")
+    $instProc = Start-Process -FilePath $OutExe -ArgumentList $installArgs -Wait -PassThru
+    if ($instProc.ExitCode -ne 0) {
+        Write-Host ""
+        Write-Host "[ERROR] Failed to overwrite $InstallExe." -ForegroundColor Red
+        Write-Host "If an older elevated ProxyLauncher is currently running, please right-click its tray icon and choose 'Quit', then re-run this script." -ForegroundColor Yellow
+        exit $instProc.ExitCode
     }
-    Start-Sleep -Milliseconds 300
 
-    New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
-    Copy-Item -Force $OutExe $InstallExe
+    $ShortcutPath = Join-Path ([Environment]::GetFolderPath("Programs")) "$AppName.lnk"
+    Write-Host "Installed successfully:" -ForegroundColor Green
+    Write-Host "  Binary    : $InstallExe"
+    Write-Host "  Shortcut  : $ShortcutPath"
+    Write-Host "  Uninstall : Settings -> Apps -> ProxyLauncher (or run uninstall.cmd / uninstall.ps1)"
 
-    # Create Start Menu shortcut
-    $StartMenuPrograms = [Environment]::GetFolderPath("Programs")
-    $ShortcutPath = Join-Path $StartMenuPrograms "$AppName.lnk"
-    $WshShell = New-Object -ComObject WScript.Shell
-    $Shortcut = $WshShell.CreateShortcut($ShortcutPath)
-    $Shortcut.TargetPath = $InstallExe
-    $Shortcut.WorkingDirectory = $InstallDir
-    $Shortcut.IconLocation = "$InstallExe,0"
-    $Shortcut.Description = "ProxyLauncher - Per-app proxy launcher and ProxyBridge control panel"
-    $Shortcut.Save()
-
-    Write-Host "Installed successfully:"
-    Write-Host "  Binary   : $InstallExe"
-    Write-Host "  Shortcut : $ShortcutPath"
+    if (-not $NoLaunch) {
+        Write-Host "==> Launching ProxyLauncher..."
+        Start-Process -FilePath $InstallExe -WorkingDirectory $InstallDir
+    }
 } else {
     Write-Host "Built successfully (no-install): $OutExe"
 }

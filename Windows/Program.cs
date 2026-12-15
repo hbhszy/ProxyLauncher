@@ -275,6 +275,7 @@ namespace ProxyLauncher
 
         private Mutex _instanceMutex;
         private EventWaitHandle _showEvent;
+        private EventWaitHandle _quitEvent;
         private CancellationTokenSource _ipcCts;
         private AppViewModel _vm;
         private PopoverWindow _popover;
@@ -299,6 +300,13 @@ namespace ProxyLauncher
             bool elevatedHandoff = false;
             bool noAutoElevate = false;
             bool enableAutostartOnLaunch = false;
+            bool cmdQuit = false;
+            bool cmdInstall = false;
+            bool cmdUninstall = false;
+            bool cmdRemoveAutostartTask = false;
+            bool cmdQuiet = false;
+            bool cmdNoLaunch = false;
+            bool cmdPurgeConfig = false;
             if (args != null)
             {
                 for (int i = 0; i < args.Length; i++)
@@ -320,7 +328,71 @@ namespace ProxyLauncher
                     {
                         enableAutostartOnLaunch = true;
                     }
+                    else if (string.Equals(args[i], "--quit", StringComparison.OrdinalIgnoreCase))
+                    {
+                        cmdQuit = true;
+                    }
+                    else if (string.Equals(args[i], "--install", StringComparison.OrdinalIgnoreCase))
+                    {
+                        cmdInstall = true;
+                    }
+                    else if (string.Equals(args[i], "--uninstall", StringComparison.OrdinalIgnoreCase))
+                    {
+                        cmdUninstall = true;
+                    }
+                    else if (string.Equals(args[i], "--remove-autostart-task", StringComparison.OrdinalIgnoreCase))
+                    {
+                        cmdRemoveAutostartTask = true;
+                    }
+                    else if (string.Equals(args[i], "--quiet", StringComparison.OrdinalIgnoreCase))
+                    {
+                        cmdQuiet = true;
+                    }
+                    else if (string.Equals(args[i], "--no-launch", StringComparison.OrdinalIgnoreCase))
+                    {
+                        cmdNoLaunch = true;
+                    }
+                    else if (string.Equals(args[i], "--purge-config", StringComparison.OrdinalIgnoreCase))
+                    {
+                        cmdPurgeConfig = true;
+                    }
                 }
+            }
+
+            if (cmdRemoveAutostartTask)
+            {
+                Environment.ExitCode = LaunchAtLoginManager.RemoveScheduledTaskOnly() ? 0 : 1;
+                return;
+            }
+
+            if (cmdQuit)
+            {
+                bool blockedByElevation;
+                bool ok = AppInstaller.SignalQuitAndWait(5000, out blockedByElevation);
+                Environment.ExitCode = ok ? 0 : (blockedByElevation ? 2 : 1);
+                return;
+            }
+
+            if (cmdInstall)
+            {
+                string installErr;
+                bool ok = AppInstaller.InstallSelf(!cmdNoLaunch, out installErr);
+                if (!ok && !cmdQuiet)
+                {
+                    System.Windows.MessageBox.Show(
+                        "安装 ProxyLauncher 失败：\n\n" + installErr,
+                        "安装失败",
+                        MessageBoxButton.OK,
+                        MessageBoxImage.Warning);
+                }
+                Environment.ExitCode = ok ? 0 : 1;
+                return;
+            }
+
+            if (cmdUninstall)
+            {
+                Environment.ExitCode = AppInstaller.RunInteractiveUninstall(cmdQuiet, cmdPurgeConfig);
+                return;
             }
 
             bool createdNew;
@@ -403,6 +475,8 @@ namespace ProxyLauncher
                 ShowTrayNotification(title, message, isWarning);
             };
             _vm.RequestRestartAsAdmin += OnRequestRestartAsAdmin;
+            _vm.RequestInstallToLocal += OnRequestInstallToLocal;
+            _vm.RequestUninstall += OnRequestUninstall;
             _vm.RequestQuit += delegate() { PerformShutdown(); };
 
             if (_enableAutostartOnLaunch && _vm.IsAdmin)
@@ -613,14 +687,16 @@ namespace ProxyLauncher
                 SecurityIdentifier userSid = WindowsIdentity.GetCurrent().User;
                 EventWaitHandleSecurity sec = new EventWaitHandleSecurity();
                 sec.AddAccessRule(new EventWaitHandleAccessRule(userSid, EventWaitHandleRights.FullControl, AccessControlType.Allow));
-                bool created;
-                _showEvent = new EventWaitHandle(false, EventResetMode.AutoReset, ShowEventName, out created, sec);
+                bool createdShow;
+                _showEvent = new EventWaitHandle(false, EventResetMode.AutoReset, ShowEventName, out createdShow, sec);
+                bool createdQuit;
+                _quitEvent = new EventWaitHandle(false, EventResetMode.AutoReset, AppInstaller.QuitEventName, out createdQuit, sec);
                 _ipcCts = new CancellationTokenSource();
                 CancellationToken token = _ipcCts.Token;
 
                 Task.Run(delegate()
                 {
-                    WaitHandle[] handles = new WaitHandle[] { _showEvent, token.WaitHandle };
+                    WaitHandle[] handles = new WaitHandle[] { _showEvent, _quitEvent, token.WaitHandle };
                     while (!token.IsCancellationRequested)
                     {
                         int signaled = WaitHandle.WaitAny(handles);
@@ -633,6 +709,14 @@ namespace ProxyLauncher
                                     _popover.ShowPopover(false);
                                 }
                             }));
+                        }
+                        else if (signaled == 1 && !token.IsCancellationRequested)
+                        {
+                            Dispatcher.BeginInvoke(new Action(delegate()
+                            {
+                                PerformShutdown();
+                            }));
+                            break;
                         }
                         else
                         {
@@ -673,6 +757,38 @@ namespace ProxyLauncher
             }
         }
 
+        private void OnRequestInstallToLocal()
+        {
+            string err;
+            if (AppInstaller.InstallFromRunningInstance(out err))
+            {
+                PerformShutdown();
+            }
+            else
+            {
+                _vm.ShowToast(ToastKind.Error, "安装失败：" + err);
+            }
+        }
+
+        private void OnRequestUninstall()
+        {
+            try
+            {
+                if (_popover != null) _popover.HidePopover();
+                string exe = AppInstaller.CurrentExePath;
+                if (string.IsNullOrEmpty(exe)) return;
+                System.Diagnostics.ProcessStartInfo psi = new System.Diagnostics.ProcessStartInfo();
+                psi.FileName = exe;
+                psi.Arguments = "--uninstall";
+                psi.UseShellExecute = true;
+                System.Diagnostics.Process.Start(psi);
+            }
+            catch (Exception ex)
+            {
+                _vm.ShowToast(ToastKind.Error, "启动卸载程序失败：" + ex.Message);
+            }
+        }
+
         private void PerformShutdown()
         {
             CleanupBeforeExit();
@@ -695,6 +811,11 @@ namespace ProxyLauncher
             {
                 try { _showEvent.Dispose(); } catch { }
                 _showEvent = null;
+            }
+            if (_quitEvent != null)
+            {
+                try { _quitEvent.Dispose(); } catch { }
+                _quitEvent = null;
             }
             if (_vm != null)
             {

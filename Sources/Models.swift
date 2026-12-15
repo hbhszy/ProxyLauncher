@@ -114,6 +114,7 @@ struct ProxyConfig: Codable, Equatable {
     var autoResumeAfterTun: Bool = true
     var proxyBridgeAppPaths: [String] = []
     var proxyBridgeInitialized: Bool = false
+    var proxyBridgeCustomDir: String = ""
 
     // 极简白名单：只展示用户主动管理的应用
     var managedAppPaths: [String] = []
@@ -137,6 +138,7 @@ struct ProxyConfig: Codable, Equatable {
         autoResumeAfterTun: Bool = true,
         proxyBridgeAppPaths: [String] = [],
         proxyBridgeInitialized: Bool = false,
+        proxyBridgeCustomDir: String = "",
         managedAppPaths: [String] = [],
         managedAppsInitialized: Bool = false
     ) {
@@ -155,6 +157,7 @@ struct ProxyConfig: Codable, Equatable {
         self.autoResumeAfterTun = autoResumeAfterTun
         self.proxyBridgeAppPaths = proxyBridgeAppPaths
         self.proxyBridgeInitialized = proxyBridgeInitialized
+        self.proxyBridgeCustomDir = proxyBridgeCustomDir
         self.managedAppPaths = managedAppPaths
         self.managedAppsInitialized = managedAppsInitialized
     }
@@ -176,6 +179,7 @@ struct ProxyConfig: Codable, Equatable {
         autoResumeAfterTun = try c.decodeIfPresent(Bool.self, forKey: .autoResumeAfterTun) ?? true
         proxyBridgeAppPaths = try c.decodeIfPresent([String].self, forKey: .proxyBridgeAppPaths) ?? []
         proxyBridgeInitialized = try c.decodeIfPresent(Bool.self, forKey: .proxyBridgeInitialized) ?? false
+        proxyBridgeCustomDir = try c.decodeIfPresent(String.self, forKey: .proxyBridgeCustomDir) ?? ""
         managedAppPaths = try c.decodeIfPresent([String].self, forKey: .managedAppPaths) ?? []
         managedAppsInitialized = try c.decodeIfPresent(Bool.self, forKey: .managedAppsInitialized) ?? false
     }

@@ -1502,7 +1502,71 @@ namespace ProxyLauncher
             catch { }
         }
 
+        public static void SyncAutostartPathIfInstalled()
+        {
+            if (!AppInstaller.IsRunningFromInstallDir) return;
+            string installedExe = AppInstaller.InstallExePath;
+            try
+            {
+                if (HasRegistryRunEntry())
+                {
+                    string existing = GetRegistryRunValue();
+                    if (!string.IsNullOrEmpty(existing)
+                        && existing.IndexOf(installedExe, StringComparison.OrdinalIgnoreCase) < 0)
+                    {
+                        string err;
+                        SetRegistryRunEntry(installedExe, out err);
+                    }
+                }
+                if (Win32Interop.IsRunningAsAdmin() && HasScheduledTask())
+                {
+                    string taskXml = QueryScheduledTaskXml();
+                    if (!string.IsNullOrEmpty(taskXml)
+                        && taskXml.IndexOf(installedExe, StringComparison.OrdinalIgnoreCase) < 0)
+                    {
+                        string err;
+                        CreateElevatedScheduledTask(installedExe, out err);
+                    }
+                }
+            }
+            catch { }
+        }
+
+        public static bool RemoveScheduledTaskOnly()
+        {
+            if (!HasScheduledTask()) return true;
+            try
+            {
+                int code = RunSchtasks("/Delete /TN \"" + TaskName + "\" /F");
+                return code == 0 || !HasScheduledTask();
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        public static void RemoveRegistryRunEntryOnly()
+        {
+            RemoveRegistryRunEntry();
+        }
+
         public static bool SetEnabled(bool enabled, out string errorMessage)
+        {
+            string exePath;
+            try
+            {
+                exePath = Process.GetCurrentProcess().MainModule.FileName;
+            }
+            catch (Exception ex)
+            {
+                errorMessage = ex.Message;
+                return false;
+            }
+            return SetEnabledForPath(enabled, exePath, out errorMessage);
+        }
+
+        public static bool SetEnabledForPath(bool enabled, string exePath, out string errorMessage)
         {
             errorMessage = "";
             if (!enabled)
@@ -1512,14 +1576,9 @@ namespace ProxyLauncher
                 return true;
             }
 
-            string exePath;
-            try
+            if (string.IsNullOrWhiteSpace(exePath))
             {
-                exePath = Process.GetCurrentProcess().MainModule.FileName;
-            }
-            catch (Exception ex)
-            {
-                errorMessage = ex.Message;
+                errorMessage = "无效的程序路径";
                 return false;
             }
 
@@ -1541,21 +1600,26 @@ namespace ProxyLauncher
             return SetRegistryRunEntry(exePath, out errorMessage);
         }
 
-        private static bool HasRegistryRunEntry()
+        private static string GetRegistryRunValue()
         {
             try
             {
                 using (RegistryKey key = Registry.CurrentUser.OpenSubKey(RunKeyPath, false))
                 {
-                    if (key == null) return false;
+                    if (key == null) return "";
                     object val = key.GetValue(ValueName);
-                    return val != null && !string.IsNullOrWhiteSpace(val.ToString());
+                    return val == null ? "" : val.ToString();
                 }
             }
             catch
             {
-                return false;
+                return "";
             }
+        }
+
+        private static bool HasRegistryRunEntry()
+        {
+            return !string.IsNullOrWhiteSpace(GetRegistryRunValue());
         }
 
         private static bool SetRegistryRunEntry(string exePath, out string errorMessage)
@@ -1693,6 +1757,30 @@ namespace ProxyLauncher
             }
         }
 
+        private static string QueryScheduledTaskXml()
+        {
+            try
+            {
+                ProcessStartInfo psi = new ProcessStartInfo();
+                psi.FileName = "schtasks.exe";
+                psi.Arguments = "/Query /TN \"" + TaskName + "\" /XML";
+                psi.UseShellExecute = false;
+                psi.CreateNoWindow = true;
+                psi.RedirectStandardOutput = true;
+                psi.RedirectStandardError = true;
+                using (Process proc = Process.Start(psi))
+                {
+                    string output = proc.StandardOutput.ReadToEnd();
+                    proc.WaitForExit(5000);
+                    return proc.HasExited && proc.ExitCode == 0 ? output : "";
+                }
+            }
+            catch
+            {
+                return "";
+            }
+        }
+
         private static string EscapeXml(string s)
         {
             if (string.IsNullOrEmpty(s)) return "";
@@ -1701,6 +1789,550 @@ namespace ProxyLauncher
                     .Replace(">", "&gt;")
                     .Replace("\"", "&quot;")
                     .Replace("'", "&apos;");
+        }
+    }
+
+    public static class AppInstaller
+    {
+        public const string QuitEventName = @"Local\ProxyLauncher_Quit_Event";
+        private const string UninstallRegSubKey = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\ProxyLauncher";
+
+        public static string InstallDir
+        {
+            get
+            {
+                string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+                return Path.Combine(localAppData, "Programs", "ProxyLauncher");
+            }
+        }
+
+        public static string InstallExePath
+        {
+            get { return Path.Combine(InstallDir, "ProxyLauncher.exe"); }
+        }
+
+        public static string StartMenuShortcutPath
+        {
+            get
+            {
+                string startMenu = Environment.GetFolderPath(Environment.SpecialFolder.Programs);
+                return Path.Combine(startMenu, "ProxyLauncher.lnk");
+            }
+        }
+
+        public static string ConfigDir
+        {
+            get
+            {
+                string appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
+                return Path.Combine(appData, "ProxyLauncher");
+            }
+        }
+
+        public static string CurrentExePath
+        {
+            get
+            {
+                try
+                {
+                    return ProxyURLParser.StandardizePath(Process.GetCurrentProcess().MainModule.FileName);
+                }
+                catch
+                {
+                    return "";
+                }
+            }
+        }
+
+        public static bool IsRunningFromInstallDir
+        {
+            get
+            {
+                string cur = CurrentExePath;
+                if (string.IsNullOrEmpty(cur)) return false;
+                return string.Equals(cur, ProxyURLParser.StandardizePath(InstallExePath), StringComparison.OrdinalIgnoreCase);
+            }
+        }
+
+        public static bool IsInstalled
+        {
+            get { return File.Exists(InstallExePath); }
+        }
+
+        public static string AppVersionString
+        {
+            get
+            {
+                try
+                {
+                    Version v = typeof(AppInstaller).Assembly.GetName().Version;
+                    if (v != null)
+                    {
+                        return string.Format("{0}.{1}.{2}", v.Major, v.Minor, v.Build);
+                    }
+                }
+                catch { }
+                return "1.0.0";
+            }
+        }
+
+        /// <summary>
+        /// Signals any running ProxyLauncher instance(s) via the user-accessible IPC Quit event
+        /// (works even when the running instance is elevated as Administrator) and waits for them to exit.
+        /// </summary>
+        public static bool SignalQuitAndWait(int timeoutMs, out bool blockedByElevation)
+        {
+            blockedByElevation = false;
+            int myPid = Process.GetCurrentProcess().Id;
+
+            if (!HasOtherProxyLauncherProcess(myPid))
+            {
+                return true;
+            }
+
+            // 1. Graceful IPC quit signal (crosses UIPI / elevation boundary because event ACL grants current user SID FullControl)
+            try
+            {
+                System.Threading.EventWaitHandle quitEvt;
+                if (System.Threading.EventWaitHandle.TryOpenExisting(
+                    QuitEventName,
+                    System.Security.AccessControl.EventWaitHandleRights.Modify,
+                    out quitEvt))
+                {
+                    quitEvt.Set();
+                    quitEvt.Dispose();
+                }
+            }
+            catch { }
+
+            DateTime deadline = DateTime.UtcNow.AddMilliseconds(Math.Max(500, timeoutMs));
+            while (DateTime.UtcNow < deadline)
+            {
+                if (!HasOtherProxyLauncherProcess(myPid))
+                {
+                    return true;
+                }
+                System.Threading.Thread.Sleep(150);
+            }
+
+            // 2. Fallback for older versions that do not listen to QuitEventName
+            Process[] procs = Process.GetProcessesByName("ProxyLauncher");
+            for (int i = 0; i < procs.Length; i++)
+            {
+                Process p = procs[i];
+                try
+                {
+                    if (p.Id == myPid) continue;
+                    try
+                    {
+                        p.CloseMainWindow();
+                        if (!p.WaitForExit(800))
+                        {
+                            p.Kill();
+                            p.WaitForExit(1500);
+                        }
+                    }
+                    catch (System.ComponentModel.Win32Exception)
+                    {
+                        blockedByElevation = true;
+                    }
+                    catch (UnauthorizedAccessException)
+                    {
+                        blockedByElevation = true;
+                    }
+                }
+                finally
+                {
+                    try { p.Dispose(); } catch { }
+                }
+            }
+
+            System.Threading.Thread.Sleep(200);
+            bool gone = !HasOtherProxyLauncherProcess(myPid);
+            if (gone) blockedByElevation = false;
+            return gone;
+        }
+
+        private static bool HasOtherProxyLauncherProcess(int myPid)
+        {
+            Process[] procs = Process.GetProcessesByName("ProxyLauncher");
+            bool found = false;
+            for (int i = 0; i < procs.Length; i++)
+            {
+                try
+                {
+                    if (procs[i].Id != myPid && !procs[i].HasExited)
+                    {
+                        found = true;
+                    }
+                }
+                catch
+                {
+                    // Access denied when inspecting HasExited means another elevated instance exists
+                    if (procs[i].Id != myPid) found = true;
+                }
+                finally
+                {
+                    try { procs[i].Dispose(); } catch { }
+                }
+            }
+            return found;
+        }
+
+        public static bool InstallSelf(bool launchAfter, out string errorMessage)
+        {
+            return InstallInternal(launchAfter, true, "", out errorMessage);
+        }
+
+        /// <summary>
+        /// Copies the currently running portable binary to the standard install directory,
+        /// registers shortcut/uninstall metadata, and spawns the installed binary with handoff.
+        /// Caller should call PerformShutdown() immediately when this returns true.
+        /// </summary>
+        public static bool InstallFromRunningInstance(out string errorMessage)
+        {
+            return InstallInternal(true, false, "--elevated-handoff", out errorMessage);
+        }
+
+        private static bool InstallInternal(bool launchAfter, bool quitExistingFirst, string launchArgs, out string errorMessage)
+        {
+            errorMessage = "";
+            string srcExe = CurrentExePath;
+            string dstExe = ProxyURLParser.StandardizePath(InstallExePath);
+
+            if (string.IsNullOrEmpty(srcExe) || !File.Exists(srcExe))
+            {
+                errorMessage = "无法定位当前程序路径";
+                return false;
+            }
+
+            if (quitExistingFirst)
+            {
+                bool blockedByElevation;
+                if (!SignalQuitAndWait(5000, out blockedByElevation))
+                {
+                    errorMessage = blockedByElevation
+                        ? "检测到正在以管理员权限运行的旧版 ProxyLauncher，请先右键托盘图标退出它后重试。"
+                        : "无法关闭正在运行的 ProxyLauncher 实例，请先退出后重试。";
+                    return false;
+                }
+            }
+
+            try
+            {
+                Directory.CreateDirectory(InstallDir);
+
+                if (!string.Equals(srcExe, dstExe, StringComparison.OrdinalIgnoreCase))
+                {
+                    Exception lastCopyErr = null;
+                    bool copied = false;
+                    for (int attempt = 0; attempt < 8; attempt++)
+                    {
+                        try
+                        {
+                            File.Copy(srcExe, dstExe, true);
+                            copied = true;
+                            break;
+                        }
+                        catch (IOException ex)
+                        {
+                            lastCopyErr = ex;
+                            System.Threading.Thread.Sleep(250);
+                        }
+                        catch (UnauthorizedAccessException ex)
+                        {
+                            lastCopyErr = ex;
+                            System.Threading.Thread.Sleep(250);
+                        }
+                    }
+                    if (!copied)
+                    {
+                        errorMessage = "复制程序文件失败：" + (lastCopyErr != null ? lastCopyErr.Message : "目标文件被占用");
+                        return false;
+                    }
+                }
+
+                CreateStartMenuShortcut(dstExe);
+                RegisterUninstallEntry(dstExe);
+
+                // Keep existing autostart entry pointing to the installed binary
+                if (LaunchAtLoginManager.IsEnabled)
+                {
+                    if (Win32Interop.IsRunningAsAdmin() || !LaunchAtLoginManager.IsElevatedTaskEnabled)
+                    {
+                        string runErr;
+                        LaunchAtLoginManager.SetEnabledForPath(true, dstExe, out runErr);
+                    }
+                }
+
+                if (launchAfter)
+                {
+                    ProcessStartInfo psi = new ProcessStartInfo();
+                    psi.FileName = dstExe;
+                    psi.Arguments = launchArgs ?? "";
+                    psi.WorkingDirectory = InstallDir;
+                    psi.UseShellExecute = true;
+                    Process.Start(psi);
+                }
+
+                return true;
+            }
+            catch (Exception ex)
+            {
+                errorMessage = ex.Message;
+                return false;
+            }
+        }
+
+        public static void CreateStartMenuShortcut(string targetExe)
+        {
+            string shortcutPath = StartMenuShortcutPath;
+            string parentDir = Path.GetDirectoryName(shortcutPath);
+            if (!string.IsNullOrEmpty(parentDir) && !Directory.Exists(parentDir))
+            {
+                Directory.CreateDirectory(parentDir);
+            }
+
+            Type shellType = Type.GetTypeFromProgID("WScript.Shell");
+            if (shellType == null) return;
+
+            object shell = null;
+            object shortcut = null;
+            try
+            {
+                shell = Activator.CreateInstance(shellType);
+                shortcut = shellType.InvokeMember(
+                    "CreateShortcut",
+                    System.Reflection.BindingFlags.InvokeMethod,
+                    null,
+                    shell,
+                    new object[] { shortcutPath });
+
+                Type scType = shortcut.GetType();
+                scType.InvokeMember("TargetPath", System.Reflection.BindingFlags.SetProperty, null, shortcut, new object[] { targetExe });
+                scType.InvokeMember("WorkingDirectory", System.Reflection.BindingFlags.SetProperty, null, shortcut, new object[] { Path.GetDirectoryName(targetExe) });
+                scType.InvokeMember("IconLocation", System.Reflection.BindingFlags.SetProperty, null, shortcut, new object[] { targetExe + ",0" });
+                scType.InvokeMember("Description", System.Reflection.BindingFlags.SetProperty, null, shortcut, new object[] { "ProxyLauncher - Per-app proxy launcher and ProxyBridge control panel" });
+                scType.InvokeMember("Save", System.Reflection.BindingFlags.InvokeMethod, null, shortcut, null);
+            }
+            finally
+            {
+                try { if (shortcut != null) System.Runtime.InteropServices.Marshal.ReleaseComObject(shortcut); } catch { }
+                try { if (shell != null) System.Runtime.InteropServices.Marshal.ReleaseComObject(shell); } catch { }
+            }
+        }
+
+        public static void RegisterUninstallEntry(string installedExe)
+        {
+            try
+            {
+                int sizeKb = 256;
+                try
+                {
+                    FileInfo fi = new FileInfo(installedExe);
+                    if (fi.Exists) sizeKb = Math.Max(256, (int)Math.Ceiling(fi.Length / 1024.0));
+                }
+                catch { }
+
+                using (RegistryKey key = Registry.CurrentUser.CreateSubKey(UninstallRegSubKey))
+                {
+                    if (key == null) return;
+                    key.SetValue("DisplayName", "ProxyLauncher", RegistryValueKind.String);
+                    key.SetValue("DisplayVersion", AppVersionString, RegistryValueKind.String);
+                    key.SetValue("Publisher", "ProxyLauncher", RegistryValueKind.String);
+                    key.SetValue("DisplayIcon", installedExe + ",0", RegistryValueKind.String);
+                    key.SetValue("InstallLocation", Path.GetDirectoryName(installedExe), RegistryValueKind.String);
+                    key.SetValue("InstallDate", DateTime.Now.ToString("yyyyMMdd"), RegistryValueKind.String);
+                    key.SetValue("UninstallString", "\"" + installedExe + "\" --uninstall", RegistryValueKind.String);
+                    key.SetValue("QuietUninstallString", "\"" + installedExe + "\" --uninstall --quiet", RegistryValueKind.String);
+                    key.SetValue("EstimatedSize", sizeKb, RegistryValueKind.DWord);
+                    key.SetValue("NoModify", 1, RegistryValueKind.DWord);
+                    key.SetValue("NoRepair", 1, RegistryValueKind.DWord);
+                }
+            }
+            catch { }
+        }
+
+        public static void EnsureUninstallEntryRegistered()
+        {
+            if (!IsRunningFromInstallDir) return;
+            try
+            {
+                using (RegistryKey key = Registry.CurrentUser.OpenSubKey(UninstallRegSubKey, false))
+                {
+                    if (key != null)
+                    {
+                        string existingVer = key.GetValue("DisplayVersion") as string;
+                        if (string.Equals(existingVer, AppVersionString, StringComparison.Ordinal))
+                        {
+                            return;
+                        }
+                    }
+                }
+                RegisterUninstallEntry(InstallExePath);
+            }
+            catch { }
+        }
+
+        public static void UnregisterUninstallEntry()
+        {
+            try
+            {
+                Registry.CurrentUser.DeleteSubKeyTree(UninstallRegSubKey, false);
+            }
+            catch { }
+        }
+
+        public static int RunInteractiveUninstall(bool quiet, bool purgeConfig)
+        {
+            if (!quiet)
+            {
+                MessageBoxResult confirm = MessageBox.Show(
+                    "确定要卸载 ProxyLauncher 吗？\n\n将停止正在运行的服务，并移除程序文件、开始菜单快捷方式、系统应用记录与开机自启项。",
+                    "卸载 ProxyLauncher",
+                    MessageBoxButton.YesNo,
+                    MessageBoxImage.Question);
+                if (confirm != MessageBoxResult.Yes)
+                {
+                    return 0;
+                }
+
+                if (!purgeConfig && Directory.Exists(ConfigDir))
+                {
+                    MessageBoxResult cfgRes = MessageBox.Show(
+                        "是否同时删除个人配置与连接日志？\n\n配置目录：" + ConfigDir + "\n\n选「否」可保留应用列表和规则，方便日后重装恢复。",
+                        "清理用户配置",
+                        MessageBoxButton.YesNoCancel,
+                        MessageBoxImage.Question);
+                    if (cfgRes == MessageBoxResult.Cancel)
+                    {
+                        return 0;
+                    }
+                    purgeConfig = (cfgRes == MessageBoxResult.Yes);
+                }
+            }
+
+            // 1. Gracefully stop any running ProxyLauncher instance
+            bool blockedByElevation;
+            if (!SignalQuitAndWait(5000, out blockedByElevation))
+            {
+                if (!quiet)
+                {
+                    MessageBox.Show(
+                        blockedByElevation
+                            ? "检测到正在以管理员权限运行的旧版 ProxyLauncher，请先在托盘右键退出它，然后重新运行卸载。"
+                            : "未能停止正在运行的 ProxyLauncher，请先手动退出后再卸载。",
+                        "卸载中止",
+                        MessageBoxButton.OK,
+                        MessageBoxImage.Warning);
+                }
+                return 1;
+            }
+
+            // 2. Remove Registry Run entry & elevated Scheduled Task (requesting UAC once if needed)
+            LaunchAtLoginManager.RemoveRegistryRunEntryOnly();
+            bool taskStillExists = false;
+            if (LaunchAtLoginManager.IsElevatedTaskEnabled)
+            {
+                if (Win32Interop.IsRunningAsAdmin())
+                {
+                    taskStillExists = !LaunchAtLoginManager.RemoveScheduledTaskOnly();
+                }
+                else
+                {
+                    try
+                    {
+                        ProcessStartInfo psi = new ProcessStartInfo();
+                        psi.FileName = CurrentExePath;
+                        psi.Arguments = "--remove-autostart-task";
+                        psi.UseShellExecute = true;
+                        psi.Verb = "runas";
+                        using (Process helper = Process.Start(psi))
+                        {
+                            if (helper != null) helper.WaitForExit(10000);
+                        }
+                    }
+                    catch { }
+                    taskStillExists = LaunchAtLoginManager.IsElevatedTaskEnabled;
+                }
+            }
+
+            // 3. Remove Start Menu shortcut & Uninstall registry entry
+            try
+            {
+                if (File.Exists(StartMenuShortcutPath)) File.Delete(StartMenuShortcutPath);
+            }
+            catch { }
+            UnregisterUninstallEntry();
+
+            // 4. Optional config directory cleanup
+            if (purgeConfig)
+            {
+                try
+                {
+                    if (Directory.Exists(ConfigDir)) Directory.Delete(ConfigDir, true);
+                }
+                catch { }
+            }
+
+            // 5. Remove installed binary & directory
+            string curExe = CurrentExePath;
+            string instDir = ProxyURLParser.StandardizePath(InstallDir);
+            bool runningInsideInstallDir = !string.IsNullOrEmpty(curExe)
+                && curExe.StartsWith(instDir + "\\", StringComparison.OrdinalIgnoreCase);
+
+            if (!runningInsideInstallDir)
+            {
+                try
+                {
+                    if (Directory.Exists(instDir)) Directory.Delete(instDir, true);
+                }
+                catch { }
+            }
+
+            if (!quiet)
+            {
+                string msg = "ProxyLauncher 已卸载完成。";
+                if (taskStillExists)
+                {
+                    msg += "\n\n注意：管理员开机计划任务未能移除（可能取消了 UAC），你可稍后以管理员运行：schtasks /Delete /TN ProxyLauncher /F";
+                }
+                MessageBox.Show(msg, "卸载完成", MessageBoxButton.OK, MessageBoxImage.Information);
+            }
+
+            if (runningInsideInstallDir)
+            {
+                ScheduleSelfDirectoryCleanup(curExe, instDir);
+            }
+
+            return 0;
+        }
+
+        private static void ScheduleSelfDirectoryCleanup(string exePath, string installDir)
+        {
+            try
+            {
+                // Safety guard: only clean the expected ProxyLauncher directory under LocalAppData\Programs
+                string expected = ProxyURLParser.StandardizePath(InstallDir);
+                if (!string.Equals(ProxyURLParser.StandardizePath(installDir), expected, StringComparison.OrdinalIgnoreCase))
+                {
+                    return;
+                }
+
+                string cmdArgs = string.Format(
+                    "/c ping 127.0.0.1 -n 2 >nul & del /f /q \"{0}\" >nul 2>&1 & rmdir /s /q \"{1}\" >nul 2>&1",
+                    exePath.Replace("\"", ""),
+                    installDir.Replace("\"", ""));
+
+                ProcessStartInfo psi = new ProcessStartInfo();
+                psi.FileName = "cmd.exe";
+                psi.Arguments = cmdArgs;
+                psi.UseShellExecute = false;
+                psi.CreateNoWindow = true;
+                psi.WindowStyle = ProcessWindowStyle.Hidden;
+                Process.Start(psi);
+            }
+            catch { }
         }
     }
 }

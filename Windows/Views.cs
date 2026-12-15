@@ -835,6 +835,17 @@ namespace ProxyLauncher
                 root.Children.Add(dTun);
             }
 
+            // ProxyBridge Missing Guidance Banner (dismissible per session)
+            if (_vm.ShowProxyBridgeInstallBanner)
+            {
+                UIElement pbBanner = BuildProxyBridgeInstallBanner();
+                DockPanel.SetDock(pbBanner, Dock.Top);
+                root.Children.Add(pbBanner);
+                Border dPb = UIFactory.Divider(_palette);
+                DockPanel.SetDock(dPb, Dock.Top);
+                root.Children.Add(dPb);
+            }
+
             // Admin Elevation Banner (Windows-specific: WinDivert needs Admin)
             if (_vm.IsProxyBridgeInstalled && _vm.Config.ProxyBridgeEnabled && !_vm.IsAdmin)
             {
@@ -1069,6 +1080,63 @@ namespace ProxyLauncher
             });
 
             banner.Child = sp;
+            return banner;
+        }
+
+        private UIElement BuildProxyBridgeInstallBanner()
+        {
+            Border banner = new Border
+            {
+                Background = _palette.SubtleBg,
+                Padding = new Thickness(12, 6, 8, 6)
+            };
+            DockPanel dp = new DockPanel { LastChildFill = true };
+
+            StackPanel actions = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            Border guideBtn = UIFactory.CreateTextButton(
+                "去安装",
+                _palette,
+                delegate() { _vm.NavigateTo(ActiveScreen.Settings()); },
+                11, true, false, false, "查看 ProxyBridge 安装与路径配置");
+            guideBtn.Margin = new Thickness(6, 0, 4, 0);
+            actions.Children.Add(guideBtn);
+
+            Border closeBtn = UIFactory.CreateTextButton(
+                "×",
+                _palette,
+                delegate() { _vm.DismissProxyBridgeBanner(); },
+                11, false, false, false, "本次隐藏提示");
+            actions.Children.Add(closeBtn);
+
+            DockPanel.SetDock(actions, Dock.Right);
+            dp.Children.Add(actions);
+
+            StackPanel left = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            Ellipse dot = new Ellipse
+            {
+                Width = 6,
+                Height = 6,
+                Fill = _palette.Accent,
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(0, 1, 6, 0)
+            };
+            left.Children.Add(dot);
+            left.Children.Add(new TextBlock
+            {
+                Text = "未装 ProxyBridge（仅环境变量模式）",
+                FontFamily = UIFactory.UiFont,
+                FontSize = 11,
+                Foreground = _palette.PrimaryText,
+                VerticalAlignment = VerticalAlignment.Center,
+                TextTrimming = TextTrimming.CharacterEllipsis
+            });
+            dp.Children.Add(left);
+
+            banner.Child = dp;
             return banner;
         }
 
@@ -1941,7 +2009,7 @@ namespace ProxyLauncher
                 });
                 pbStack.Children.Add(new TextBlock
                 {
-                    Text = "安装 Windows 版 ProxyBridge 后可按进程透明接管任意桌面软件流量，免开 Clash TUN。",
+                    Text = "推荐安装 Windows 版 ProxyBridge v4.0+（Setup 安装包）以按进程透明接管流量、免开 Clash TUN；装完点「重新检测」即可生效。",
                     FontFamily = UIFactory.UiFont,
                     FontSize = 11,
                     Foreground = pal.SecondaryText,
@@ -2047,13 +2115,71 @@ namespace ProxyLauncher
                 }
             }
 
+            if (!vm.IsRunningFromInstallDir)
+            {
+                Border installCard = new Border
+                {
+                    CornerRadius = new CornerRadius(8),
+                    Background = pal.SubtleBg,
+                    BorderBrush = pal.BorderBrush,
+                    BorderThickness = new Thickness(1),
+                    Padding = new Thickness(10),
+                    Margin = new Thickness(0, 2, 0, 10)
+                };
+                DockPanel idp = new DockPanel { LastChildFill = true };
+                Border instBtn = UIFactory.CreateTextButton(
+                    "安装到本机",
+                    pal,
+                    delegate() { _vm.TriggerInstallToLocal(); },
+                    11, true, false, false,
+                    "复制到用户程序目录、创建开始菜单快捷方式并支持系统应用列表卸载");
+                instBtn.VerticalAlignment = VerticalAlignment.Center;
+                instBtn.Margin = new Thickness(8, 0, 0, 0);
+                DockPanel.SetDock(instBtn, Dock.Right);
+                idp.Children.Add(instBtn);
+
+                StackPanel itext = new StackPanel { Orientation = Orientation.Vertical };
+                itext.Children.Add(new TextBlock
+                {
+                    Text = "当前以便携模式运行",
+                    FontFamily = UIFactory.UiFont,
+                    FontSize = 11.5,
+                    FontWeight = FontWeights.SemiBold,
+                    Foreground = pal.PrimaryText
+                });
+                itext.Children.Add(new TextBlock
+                {
+                    Text = "可一键安装到开始菜单与系统应用列表",
+                    FontFamily = UIFactory.UiFont,
+                    FontSize = 10.5,
+                    Foreground = pal.SecondaryText,
+                    TextWrapping = TextWrapping.Wrap,
+                    Margin = new Thickness(0, 2, 0, 0)
+                });
+                idp.Children.Add(itext);
+                installCard.Child = idp;
+                body.Children.Add(installCard);
+            }
+
             Border div2 = UIFactory.Divider(pal);
             div2.Margin = new Thickness(0, 6, 0, 10);
             body.Children.Add(div2);
 
+            StackPanel footerRow = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                HorizontalAlignment = HorizontalAlignment.Center
+            };
             Border quitBtn = UIFactory.CreateTextButton("退出 ProxyLauncher", pal, delegate() { _vm.TriggerQuit(); }, 11.5, false, true, false, null);
-            quitBtn.HorizontalAlignment = HorizontalAlignment.Center;
-            body.Children.Add(quitBtn);
+            footerRow.Children.Add(quitBtn);
+
+            if (vm.IsRunningFromInstallDir)
+            {
+                Border uninstBtn = UIFactory.CreateTextButton("卸载...", pal, delegate() { _vm.TriggerUninstall(); }, 11.5, false, false, true, "卸载 ProxyLauncher 并清理自启动项");
+                uninstBtn.Margin = new Thickness(8, 0, 0, 0);
+                footerRow.Children.Add(uninstBtn);
+            }
+            body.Children.Add(footerRow);
 
             Children.Add(UIFactory.CreateScrollViewer(body));
         }

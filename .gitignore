@@ -7,6 +7,7 @@ obj/
 *.ico
 *.icns
 *.iconset/
+*.dmg
 *.pdb
 
 # macOS metadata

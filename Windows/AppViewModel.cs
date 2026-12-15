@@ -21,6 +21,8 @@ namespace ProxyLauncher
         public event Action LogsUpdated;
         public event Action<string, string, bool> TrayNotificationRequested;
         public event Action<string> RequestRestartAsAdmin;
+        public event Action RequestInstallToLocal;
+        public event Action RequestUninstall;
         public event Action RequestQuit;
 
         private readonly Dispatcher _dispatcher;
@@ -51,8 +53,11 @@ namespace ProxyLauncher
         public bool IsModalDialogOpen { get { return _isModalDialogOpen; } }
         public string ActiveTunAdapterName { get; private set; }
         public bool PausedByTunConflict { get; private set; }
+        public bool IsProxyBridgeBannerDismissed { get; private set; }
 
         public bool IsAdmin { get { return Win32Interop.IsRunningAsAdmin(); } }
+        public bool IsRunningFromInstallDir { get { return AppInstaller.IsRunningFromInstallDir; } }
+        public bool ShowProxyBridgeInstallBanner { get { return !IsProxyBridgeInstalled && !IsProxyBridgeBannerDismissed; } }
 
         public string ProxyBridgeExePath
         {
@@ -82,6 +87,8 @@ namespace ProxyLauncher
             {
                 LaunchAtLoginManager.UpgradeRegistryToElevatedTaskIfNeeded();
             }
+            LaunchAtLoginManager.SyncAutostartPathIfInstalled();
+            AppInstaller.EnsureUninstallEntryRegistered();
             RefreshLaunchAtLoginState();
 
             RefreshAppsInternal();
@@ -233,17 +240,20 @@ namespace ProxyLauncher
                         int visibleRows = Math.Min(rows, 3);
                         double headerHeight = 54;
                         double tunExtra = !string.IsNullOrEmpty(ActiveTunAdapterName) ? 40 : 0;
+                        double pbInstallExtra = ShowProxyBridgeInstallBanner ? 40 : 0;
                         double adminExtra = (IsProxyBridgeInstalled && Config.ProxyBridgeEnabled && !IsAdmin) ? 40 : 0;
                         double errorExtra = (PbState.Kind == ProxyBridgeEngineStateKind.Error && IsProxyBridgeInstalled && Config.ProxyBridgeEnabled) ? 44 : 0;
                         double alertExtra = PendingAlert != null ? 66 : 0;
                         double gridHeight = visibleRows * 86 + 22;
-                        return new Size(336, headerHeight + tunExtra + adminExtra + errorExtra + alertExtra + gridHeight);
+                        return new Size(336, headerHeight + tunExtra + pbInstallExtra + adminExtra + errorExtra + alertExtra + gridHeight);
                     case ActiveScreenKind.AddApps:
                         return new Size(364, 440);
                     case ActiveScreenKind.Logs:
                         return new Size(364, 400);
                     case ActiveScreenKind.Settings:
-                        return new Size(336, IsProxyBridgeInstalled ? (IsAdmin ? 445 : 490) : 395);
+                        double baseSettingsH = IsProxyBridgeInstalled ? (IsAdmin ? 445 : 490) : 412;
+                        if (!IsRunningFromInstallDir) baseSettingsH += 68;
+                        return new Size(336, Math.Min(baseSettingsH, 540));
                     case ActiveScreenKind.AppDetail:
                         return new Size(336, IsProxyBridgeInstalled ? 390 : 280);
                     default:
@@ -1064,6 +1074,26 @@ namespace ProxyLauncher
         public void TriggerRestartAsAdmin()
         {
             TriggerRestartAsAdmin("");
+        }
+
+        public void DismissProxyBridgeBanner()
+        {
+            if (IsProxyBridgeBannerDismissed) return;
+            IsProxyBridgeBannerDismissed = true;
+            NotifyStateChanged();
+            NotifyPreferredSize();
+        }
+
+        public void TriggerInstallToLocal()
+        {
+            Action handler = RequestInstallToLocal;
+            if (handler != null) handler();
+        }
+
+        public void TriggerUninstall()
+        {
+            Action handler = RequestUninstall;
+            if (handler != null) handler();
         }
 
         public void TriggerQuit()
