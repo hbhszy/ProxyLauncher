@@ -145,6 +145,7 @@ jobs:
       - name: Create or update GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
         shell: bash
         run: |
           if [[ "${{ github.ref_type }}" == "tag" ]]; then
@@ -173,10 +174,12 @@ jobs:
           - 推荐安装 [ProxyBridge](https://github.com/InterceptSuite/ProxyBridge/releases)（macOS v4.1.3+），首次安装后打开一次并在「系统设置 → 隐私与安全性」允许其网络扩展。
           EOF
 
-          if gh release view "${TAG}" >/dev/null 2>&1; then
-            gh release upload "${TAG}" release-assets/* --clobber
+          if gh release view "${TAG}" --repo "${GH_REPO}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" release-assets/* --repo "${GH_REPO}" --clobber
           else
             gh release create "${TAG}" release-assets/* \
+              --repo "${GH_REPO}" \
+              --target "${{ github.sha }}" \
               --title "ProxyLauncher ${TAG}" \
               --notes-file release-notes.md
           fi
