@@ -144,7 +144,7 @@ if (-not [string]::IsNullOrWhiteSpace($Version)) {
         [System.IO.File]::WriteAllText($genAsm, $asmContent, (New-Object System.Text.UTF8Encoding($false)))
         $AssemblyInfoFile = $genAsm
     } else {
-        Write-Warning "Ignoring invalid -Version format '$Version' (expected e.g. 1.1.0)"
+        Write-Warning "Ignoring invalid -Version format '$Version' (expected e.g. 1.2.0)"
     }
 }
 
