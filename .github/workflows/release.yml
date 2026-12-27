@@ -157,16 +157,26 @@ jobs:
             TAG="v${VER:-1.1.0}"
           fi
 
-          cat > release-notes.md <<'EOF'
+          GENERATED_NOTES="$(gh api "repos/${GH_REPO}/releases/generate-notes" \
+            -f tag_name="${TAG}" \
+            -f target_commitish="${{ github.sha }}" \
+            --jq '.body // empty' 2>/dev/null || true)"
+
+          : > release-notes.md
+          if [[ -n "${GENERATED_NOTES}" ]]; then
+            printf '%s\n\n---\n\n' "${GENERATED_NOTES}" >> release-notes.md
+          fi
+
+          cat >> release-notes.md <<'EOF'
           ## 安装指南
 
           ### Windows (64-bit)
-          - 下载 `ProxyLauncher-*-windows-x64.exe` **双击即用**（约 250 KB，免安装运行时）。
+          - 下载 `ProxyLauncher-*-windows-x64.exe` **双击即用**（免安装运行时），应用内置更新检查与一键热更新。
           - 如需加入开始菜单和系统「已安装的应用」列表，在应用 **设置页** 点击 **「安装到本机」** 即可一键完成；卸载支持直接在 Windows「设置 → 应用 → 已安装的应用」或应用设置页中卸载。
           - 推荐安装 [ProxyBridge](https://github.com/InterceptSuite/ProxyBridge/releases)（Windows `ProxyBridge-Setup-X.X.X.exe` v4.0+）开启免 TUN 系统级进程分流。
 
           ### macOS (Apple Silicon & Intel Universal)
-          - 下载 `ProxyLauncher-*-macos-universal.dmg`，打开后将 `ProxyLauncher.app` 拖入 **Applications**。
+          - 下载 `ProxyLauncher-*-macos-universal.dmg`，打开后将 `ProxyLauncher.app` 拖入 **Applications**，应用内置更新检查与一键热更新。
           - 由于应用使用 ad-hoc 签名未经过 Apple 公证，首次打开如遇“无法验证开发者/已损坏”提示，请在终端执行一次：
             ```bash
             xattr -cr /Applications/ProxyLauncher.app
@@ -176,6 +186,7 @@ jobs:
 
           if gh release view "${TAG}" --repo "${GH_REPO}" >/dev/null 2>&1; then
             gh release upload "${TAG}" release-assets/* --repo "${GH_REPO}" --clobber
+            gh release edit "${TAG}" --repo "${GH_REPO}" --notes-file release-notes.md
           else
             gh release create "${TAG}" release-assets/* \
               --repo "${GH_REPO}" \

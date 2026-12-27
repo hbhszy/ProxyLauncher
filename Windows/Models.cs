@@ -70,6 +70,18 @@ namespace ProxyLauncher
         QuitOnlyTimedOut
     }
 
+    public enum UpdateStateKind
+    {
+        Idle,
+        Checking,
+        UpToDate,
+        Available,
+        Downloading,
+        Verifying,
+        Installing,
+        Error
+    }
+
     public static class EnumHelpers
     {
         public static string ToConfigString(ChromiumFlagMode mode)
@@ -220,6 +232,11 @@ namespace ProxyLauncher
         public List<string> ManagedAppPaths { get; set; }
         public bool ManagedAppsInitialized { get; set; }
 
+        // 自动更新配置
+        public bool AutoCheckUpdates { get; set; }
+        public string SkippedUpdateVersion { get; set; }
+        public double LastUpdateCheckAt { get; set; }
+
         public ProxyConfig()
         {
             ProxyURL = "http://127.0.0.1:7897";
@@ -242,6 +259,10 @@ namespace ProxyLauncher
 
             ManagedAppPaths = new List<string>();
             ManagedAppsInitialized = false;
+
+            AutoCheckUpdates = true;
+            SkippedUpdateVersion = "";
+            LastUpdateCheckAt = 0;
         }
     }
 
@@ -439,6 +460,94 @@ namespace ProxyLauncher
         public static PendingActionAlert QuitOnlyTimedOut(AppEntry entry)
         {
             return new PendingActionAlert(PendingAlertReasonKind.QuitOnlyTimedOut, entry, false, false);
+        }
+    }
+
+    public sealed class UpdateReleaseInfo
+    {
+        public string Version { get; set; }
+        public string TagName { get; set; }
+        public string HtmlUrl { get; set; }
+        public string AssetName { get; set; }
+        public string AssetDownloadUrl { get; set; }
+        public long AssetSize { get; set; }
+        public string ChecksumsDownloadUrl { get; set; }
+    }
+
+    public sealed class UpdateState
+    {
+        public UpdateStateKind Kind { get; private set; }
+        public UpdateReleaseInfo Release { get; private set; }
+        public double Progress { get; private set; }
+        public long DownloadedBytes { get; private set; }
+        public long TotalBytes { get; private set; }
+        public string Message { get; private set; }
+
+        private UpdateState(
+            UpdateStateKind kind,
+            UpdateReleaseInfo release,
+            double progress,
+            long downloadedBytes,
+            long totalBytes,
+            string message)
+        {
+            Kind = kind;
+            Release = release;
+            Progress = progress;
+            DownloadedBytes = downloadedBytes;
+            TotalBytes = totalBytes;
+            Message = message ?? "";
+        }
+
+        public static UpdateState Idle()
+        {
+            return new UpdateState(UpdateStateKind.Idle, null, 0, 0, 0, "");
+        }
+
+        public static UpdateState Checking(UpdateReleaseInfo prevRelease)
+        {
+            return new UpdateState(UpdateStateKind.Checking, prevRelease, 0, 0, 0, "正在检查更新...");
+        }
+
+        public static UpdateState UpToDate()
+        {
+            return new UpdateState(UpdateStateKind.UpToDate, null, 0, 0, 0, "已是最新版本");
+        }
+
+        public static UpdateState Available(UpdateReleaseInfo release)
+        {
+            return new UpdateState(UpdateStateKind.Available, release, 0, 0, 0, "");
+        }
+
+        public static UpdateState Downloading(UpdateReleaseInfo release, double progress, long downloaded, long total)
+        {
+            return new UpdateState(UpdateStateKind.Downloading, release, progress, downloaded, total, "正在下载更新...");
+        }
+
+        public static UpdateState Verifying(UpdateReleaseInfo release)
+        {
+            return new UpdateState(UpdateStateKind.Verifying, release, 1.0, 0, 0, "正在校验 SHA-256...");
+        }
+
+        public static UpdateState Installing(UpdateReleaseInfo release)
+        {
+            return new UpdateState(UpdateStateKind.Installing, release, 1.0, 0, 0, "正在安装并重启...");
+        }
+
+        public static UpdateState Error(string message, UpdateReleaseInfo prevRelease)
+        {
+            return new UpdateState(UpdateStateKind.Error, prevRelease, 0, 0, 0, message ?? "更新失败");
+        }
+
+        public bool IsBusy
+        {
+            get
+            {
+                return Kind == UpdateStateKind.Checking
+                    || Kind == UpdateStateKind.Downloading
+                    || Kind == UpdateStateKind.Verifying
+                    || Kind == UpdateStateKind.Installing;
+            }
         }
     }
 
@@ -681,10 +790,12 @@ namespace ProxyLauncher
             }
 
             Dictionary<string, object> root = new Dictionary<string, object>();
+            root["autoCheckUpdates"] = cfg.AutoCheckUpdates;
             root["autoChromiumFlags"] = cfg.AutoChromiumFlags;
             root["customAppPaths"] = cfg.CustomAppPaths;
             root["injectAgyGatewayProxy"] = cfg.InjectAgyGatewayProxy;
             root["autoResumeAfterTun"] = cfg.AutoResumeAfterTun;
+            root["lastUpdateCheckAt"] = cfg.LastUpdateCheckAt;
             root["managedAppPaths"] = cfg.ManagedAppPaths;
             root["managedAppsInitialized"] = cfg.ManagedAppsInitialized;
             root["noProxy"] = cfg.NoProxy ?? "";
@@ -697,6 +808,7 @@ namespace ProxyLauncher
             root["proxyBridgeInitialized"] = cfg.ProxyBridgeInitialized;
             root["proxyBridgeProxyType"] = EnumHelpers.ToConfigString(cfg.ProxyBridgeProxyType);
             root["proxyURL"] = cfg.ProxyURL ?? "http://127.0.0.1:7897";
+            root["skippedUpdateVersion"] = cfg.SkippedUpdateVersion ?? "";
             root["usageHistory"] = usageMap;
             root["warnWhenProxyOffline"] = cfg.WarnWhenProxyOffline;
             return root;
@@ -707,6 +819,7 @@ namespace ProxyLauncher
             ProxyConfig cfg = new ProxyConfig();
             cfg.ProxyURL = ReadString(root, "proxyURL", "http://127.0.0.1:7897");
             cfg.NoProxy = ReadString(root, "noProxy", "localhost,127.0.0.1,::1,*.local");
+            cfg.AutoCheckUpdates = ReadBool(root, "autoCheckUpdates", true);
             cfg.AutoChromiumFlags = ReadBool(root, "autoChromiumFlags", true);
             cfg.InjectAgyGatewayProxy = ReadBool(root, "injectAgyGatewayProxy", true);
             cfg.WarnWhenProxyOffline = ReadBool(root, "warnWhenProxyOffline", true);
@@ -721,6 +834,8 @@ namespace ProxyLauncher
             cfg.ProxyBridgeCustomDir = ReadString(root, "proxyBridgeCustomDir", "");
             cfg.ManagedAppPaths = ReadPathList(root, "managedAppPaths");
             cfg.ManagedAppsInitialized = ReadBool(root, "managedAppsInitialized", false);
+            cfg.SkippedUpdateVersion = ReadString(root, "skippedUpdateVersion", "");
+            cfg.LastUpdateCheckAt = ReadDouble(root, "lastUpdateCheckAt", 0);
 
             object perAppObj;
             if (root.TryGetValue("perAppConfigs", out perAppObj))

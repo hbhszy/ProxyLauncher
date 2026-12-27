@@ -286,6 +286,7 @@ namespace ProxyLauncher
         private string _lastTrayTip;
         private bool _startMinimized;
         private bool _enableAutostartOnLaunch;
+        private string _updatedFromVersion;
         private bool _isShuttingDown;
 
         [STAThread]
@@ -307,6 +308,11 @@ namespace ProxyLauncher
             bool cmdQuiet = false;
             bool cmdNoLaunch = false;
             bool cmdPurgeConfig = false;
+            string applyUpdateTarget = null;
+            int waitPid = 0;
+            string prevVersion = "";
+            string cleanupUpdatePath = null;
+            string updatedFromVersion = null;
             if (args != null)
             {
                 for (int i = 0; i < args.Length; i++)
@@ -356,7 +362,39 @@ namespace ProxyLauncher
                     {
                         cmdPurgeConfig = true;
                     }
+                    else if (string.Equals(args[i], "--apply-update", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
+                    {
+                        applyUpdateTarget = args[++i];
+                    }
+                    else if (string.Equals(args[i], "--wait-pid", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
+                    {
+                        int parsedPid;
+                        if (int.TryParse(args[++i], out parsedPid)) waitPid = parsedPid;
+                    }
+                    else if (string.Equals(args[i], "--prev-version", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
+                    {
+                        prevVersion = args[++i];
+                    }
+                    else if (string.Equals(args[i], "--cleanup-update", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
+                    {
+                        cleanupUpdatePath = args[++i];
+                    }
+                    else if (string.Equals(args[i], "--updated-from", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
+                    {
+                        updatedFromVersion = args[++i];
+                    }
                 }
+            }
+
+            if (!string.IsNullOrEmpty(applyUpdateTarget))
+            {
+                Environment.ExitCode = AppUpdater.RunApplyUpdate(applyUpdateTarget, waitPid, prevVersion);
+                return;
+            }
+
+            if (!string.IsNullOrEmpty(cleanupUpdatePath))
+            {
+                AppUpdater.ScheduleTempCleanup(cleanupUpdatePath);
             }
 
             if (cmdRemoveAutostartTask)
@@ -434,6 +472,10 @@ namespace ProxyLauncher
                         mutex.Dispose();
 
                         string childArgs = "--elevated-handoff" + (startMinimized ? " --minimized" : "");
+                        if (!string.IsNullOrEmpty(updatedFromVersion))
+                        {
+                            childArgs = childArgs + " --updated-from " + ProxyURLParser.QuoteWindowsArg(updatedFromVersion);
+                        }
                         if (Win32Interop.LaunchSelfAsAdmin(childArgs))
                         {
                             return;
@@ -455,6 +497,7 @@ namespace ProxyLauncher
             app._instanceMutex = mutex;
             app._startMinimized = startMinimized;
             app._enableAutostartOnLaunch = enableAutostartOnLaunch;
+            app._updatedFromVersion = updatedFromVersion;
             app.ShutdownMode = ShutdownMode.OnExplicitShutdown;
             app.Run();
         }
@@ -501,6 +544,21 @@ namespace ProxyLauncher
                         if (!_isShuttingDown && _popover != null)
                         {
                             _popover.ShowPopover(false);
+                        }
+                    }));
+                });
+            }
+
+            if (!string.IsNullOrEmpty(_updatedFromVersion))
+            {
+                Task.Run(delegate()
+                {
+                    Thread.Sleep(600);
+                    Dispatcher.BeginInvoke(new Action(delegate()
+                    {
+                        if (!_isShuttingDown && _vm != null)
+                        {
+                            _vm.ShowToast(ToastKind.Success, "已更新至 v" + _vm.CurrentVersion);
                         }
                     }));
                 });

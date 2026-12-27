@@ -43,6 +43,9 @@ final class AppViewModel: ObservableObject {
     @Published var activeTunAdapterName: String? = nil
     private(set) var pausedByTunConflict: Bool = false
 
+    // 自动更新状态
+    @Published var updateState: UpdateState = .idle
+
     /// 供 AppDelegate 订阅，用于更新菜单栏状态图标
     var onProxyStatusChanged: ((ProxyStatus) -> Void)?
     /// 供 AppDelegate 控制弹出 NSOpenPanel / NSSavePanel 时防止 Popover 关闭
@@ -62,6 +65,14 @@ final class AppViewModel: ObservableObject {
     private var tunAutoResumeTask: Task<Void, Never>?
     private var tunPollTimer: Timer?
     private var networkMonitor: NetworkChangeMonitor?
+    private var initialUpdateDelayTask: Task<Void, Never>?
+    private var updateCheckTask: Task<Void, Never>?
+    private var updateDownloadTask: Task<Void, Never>?
+    private var updatePollTimer: Timer?
+
+    var currentVersion: String {
+        AppUpdater.currentVersion
+    }
 
     var isProxyBridgeInstalled: Bool {
         ProxyBridgeController.isInstalled(customDir: config.proxyBridgeCustomDir)
@@ -69,6 +80,20 @@ final class AppViewModel: ObservableObject {
 
     var showProxyBridgeInstallBanner: Bool {
         !isProxyBridgeInstalled && !isProxyBridgeBannerDismissed
+    }
+
+    var showUpdateBanner: Bool {
+        switch updateState {
+        case .downloading, .verifying, .installing:
+            return true
+        case let .available(rel):
+            return rel.version.caseInsensitiveCompare(config.skippedUpdateVersion) != .orderedSame
+        case let .error(_, prev):
+            guard let prev else { return false }
+            return prev.version.caseInsensitiveCompare(config.skippedUpdateVersion) != .orderedSame
+        case .idle, .checking, .upToDate:
+            return false
+        }
     }
 
     var preferredPopoverSize: NSSize {
@@ -79,6 +104,7 @@ final class AppViewModel: ObservableObject {
             let rows = max(1, (totalTiles + 3) / 4)
             let visibleRows = min(rows, 3)
             let headerHeight: CGFloat = 50
+            let updateExtra: CGFloat = showUpdateBanner ? 42 : 0
             let tunExtra: CGFloat = activeTunAdapterName != nil ? 38 : 0
             let pbInstallExtra: CGFloat = showProxyBridgeInstallBanner ? 38 : 0
             let approvalExtra: CGFloat = {
@@ -91,13 +117,13 @@ final class AppViewModel: ObservableObject {
             }()
             let alertExtra: CGFloat = pendingAlert != nil ? 62 : 0
             let gridHeight: CGFloat = CGFloat(visibleRows) * 82 + 20
-            return NSSize(width: 320, height: headerHeight + tunExtra + pbInstallExtra + approvalExtra + errorExtra + alertExtra + gridHeight)
+            return NSSize(width: 320, height: headerHeight + updateExtra + tunExtra + pbInstallExtra + approvalExtra + errorExtra + alertExtra + gridHeight)
         case .addApps:
             return NSSize(width: 348, height: 420)
         case .logs:
             return NSSize(width: 320, height: 380)
         case .settings:
-            return NSSize(width: 316, height: isProxyBridgeInstalled ? 378 : 396)
+            return NSSize(width: 316, height: isProxyBridgeInstalled ? 452 : 470)
         case .appDetail:
             return NSSize(width: 316, height: isProxyBridgeInstalled ? 356 : 230)
         }
@@ -176,6 +202,7 @@ final class AppViewModel: ObservableObject {
 
         setupWorkspaceObservers()
         setupTunMonitoring()
+        setupUpdateScheduler()
         refreshApps()
 
         Task {
@@ -196,6 +223,10 @@ final class AppViewModel: ObservableObject {
         tunDebounceTask?.cancel()
         tunAutoResumeTask?.cancel()
         networkMonitor?.stop()
+        updatePollTimer?.invalidate()
+        initialUpdateDelayTask?.cancel()
+        updateCheckTask?.cancel()
+        updateDownloadTask?.cancel()
         let nc = NSWorkspace.shared.notificationCenter
         for obs in observers {
             nc.removeObserver(obs)
@@ -211,6 +242,14 @@ final class AppViewModel: ObservableObject {
         tunAutoResumeTask = nil
         networkMonitor?.stop()
         networkMonitor = nil
+        updatePollTimer?.invalidate()
+        updatePollTimer = nil
+        initialUpdateDelayTask?.cancel()
+        initialUpdateDelayTask = nil
+        updateCheckTask?.cancel()
+        updateCheckTask = nil
+        updateDownloadTask?.cancel()
+        updateDownloadTask = nil
         pbReloadTask?.cancel()
         pbController.stopSyncForTermination()
     }
@@ -875,6 +914,188 @@ final class AppViewModel: ObservableObject {
 
     func saveConfig() {
         store.save(config)
+    }
+
+    // MARK: - 更新检查与原地热更新
+
+    private func setupUpdateScheduler() {
+        initialUpdateDelayTask?.cancel()
+        initialUpdateDelayTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 15_000_000_000)
+            guard !Task.isCancelled, let self else { return }
+            if self.config.autoCheckUpdates {
+                self.checkForUpdates(manual: false)
+            }
+        }
+
+        updatePollTimer?.invalidate()
+        updatePollTimer = Timer.scheduledTimer(withTimeInterval: 3600, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                self?.maybeRunScheduledUpdateCheck()
+            }
+        }
+    }
+
+    private func maybeRunScheduledUpdateCheck() {
+        guard config.autoCheckUpdates, !updateState.isBusy else { return }
+        let now = Date().timeIntervalSince1970
+        if now - config.lastUpdateCheckAt >= 86400 {
+            checkForUpdates(manual: false)
+        }
+    }
+
+    func setAutoCheckUpdates(_ enabled: Bool) {
+        guard config.autoCheckUpdates != enabled else { return }
+        config.autoCheckUpdates = enabled
+        saveConfig()
+    }
+
+    func skipAvailableUpdate() {
+        guard let rel = updateState.release else { return }
+        config.skippedUpdateVersion = rel.version
+        saveConfig()
+        if case .error = updateState {
+            updateState = .available(rel)
+        }
+        notifyPreferredSize()
+    }
+
+    func openUpdateReleaseNotes() {
+        let raw = updateState.release?.htmlURL ?? AppUpdater.releasesPageURL
+        if let url = URL(string: raw) {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    func checkForUpdates(manual: Bool) {
+        guard !updateState.isBusy else { return }
+        let prevRelease = updateState.release
+        if manual {
+            updateState = .checking(previousRelease: prevRelease)
+        }
+
+        let currentVer = currentVersion
+        let proxyURL = config.proxyURL
+        let proxyOnline = proxyStatus.isOnline
+
+        updateCheckTask?.cancel()
+        updateCheckTask = Task { [weak self] in
+            let result = await AppUpdater.checkForUpdates(
+                currentVersion: currentVer,
+                proxyURL: proxyURL,
+                proxyOnline: proxyOnline
+            )
+            guard !Task.isCancelled, let self else { return }
+
+            switch self.updateState {
+            case .downloading, .verifying, .installing:
+                return
+            default:
+                break
+            }
+
+            switch result {
+            case let .failed(msg):
+                if manual {
+                    self.updateState = .error(message: msg, previousRelease: prevRelease)
+                    self.showToast(.error, "检查更新失败：\(msg)")
+                }
+
+            case let .available(rel):
+                self.config.lastUpdateCheckAt = Date().timeIntervalSince1970
+                if manual && self.config.skippedUpdateVersion.caseInsensitiveCompare(rel.version) == .orderedSame {
+                    self.config.skippedUpdateVersion = ""
+                }
+                self.saveConfig()
+                self.updateState = .available(rel)
+                if manual {
+                    self.showToast(.info, "发现新版本 v\(rel.version)")
+                }
+
+            case .upToDate:
+                self.config.lastUpdateCheckAt = Date().timeIntervalSince1970
+                self.saveConfig()
+                self.updateState = .upToDate
+                if manual {
+                    self.showToast(.success, "当前已是最新版本 v\(self.currentVersion)")
+                }
+            }
+        }
+    }
+
+    func startDownloadAndInstallUpdate() {
+        guard let rel = updateState.release, !updateState.isBusy else { return }
+
+        if case let .failure(err) = AppUpdater.validateInstallTarget() {
+            updateState = .error(message: err.message, previousRelease: rel)
+            showToast(.warning, err.message)
+            return
+        }
+
+        updateState = .downloading(release: rel, progress: 0, downloaded: 0, total: rel.assetSize)
+        let proxyURL = config.proxyURL
+        let proxyOnline = proxyStatus.isOnline
+        let oldVersion = currentVersion
+
+        updateDownloadTask?.cancel()
+        updateDownloadTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let downloaded = try await AppUpdater.downloadAndVerify(
+                    release: rel,
+                    proxyURL: proxyURL,
+                    proxyOnline: proxyOnline,
+                    onProgress: { [weak self] progress, bytesDone, totalBytes in
+                        Task { @MainActor in
+                            guard let self else { return }
+                            if case .downloading = self.updateState {
+                                self.updateState = .downloading(
+                                    release: rel,
+                                    progress: progress,
+                                    downloaded: bytesDone,
+                                    total: totalBytes
+                                )
+                            }
+                        }
+                    },
+                    onVerifying: { [weak self] in
+                        Task { @MainActor in
+                            self?.updateState = .verifying(rel)
+                        }
+                    }
+                )
+
+                guard !Task.isCancelled else {
+                    try? FileManager.default.removeItem(at: downloaded.stageDir)
+                    return
+                }
+
+                self.updateState = .installing(rel)
+                let installRes = await AppUpdater.installFromVerifiedZip(
+                    stageDir: downloaded.stageDir,
+                    zipURL: downloaded.zipURL,
+                    previousVersion: oldVersion
+                )
+
+                switch installRes {
+                case .success:
+                    NSApplication.shared.terminate(nil)
+                case let .failure(err):
+                    self.updateState = .error(message: err.message, previousRelease: rel)
+                    self.showToast(.error, "更新失败：\(err.message)")
+                }
+            } catch is CancellationError {
+                self.updateState = .available(rel)
+                self.showToast(.info, "已取消下载更新")
+            } catch {
+                self.updateState = .error(message: error.localizedDescription, previousRelease: rel)
+                self.showToast(.error, "更新失败：\(error.localizedDescription)")
+            }
+        }
+    }
+
+    func cancelUpdateDownload() {
+        updateDownloadTask?.cancel()
     }
 
     func updateLaunchAtLogin(_ enabled: Bool) {

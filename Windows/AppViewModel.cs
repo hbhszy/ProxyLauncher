@@ -31,11 +31,14 @@ namespace ProxyLauncher
         private readonly HashSet<string> _proxiedPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         private readonly DispatcherTimer _runningPollTimer;
         private readonly DispatcherTimer _tunPollTimer;
+        private readonly DispatcherTimer _updatePollTimer;
 
         private CancellationTokenSource _toastCts;
         private CancellationTokenSource _pbReloadCts;
         private CancellationTokenSource _tunDebounceCts;
         private CancellationTokenSource _tunAutoResumeCts;
+        private CancellationTokenSource _updateCheckCts;
+        private CancellationTokenSource _updateDownloadCts;
         private bool _isModalDialogOpen;
         private bool _disposed;
 
@@ -54,10 +57,33 @@ namespace ProxyLauncher
         public string ActiveTunAdapterName { get; private set; }
         public bool PausedByTunConflict { get; private set; }
         public bool IsProxyBridgeBannerDismissed { get; private set; }
+        public UpdateState UpdateState { get; private set; }
 
+        public string CurrentVersion { get { return AppInstaller.AppVersionString; } }
         public bool IsAdmin { get { return Win32Interop.IsRunningAsAdmin(); } }
         public bool IsRunningFromInstallDir { get { return AppInstaller.IsRunningFromInstallDir; } }
         public bool ShowProxyBridgeInstallBanner { get { return !IsProxyBridgeInstalled && !IsProxyBridgeBannerDismissed; } }
+        public bool ShowUpdateBanner
+        {
+            get
+            {
+                if (UpdateState == null || UpdateState.Release == null) return false;
+                if (UpdateState.Kind == UpdateStateKind.Downloading
+                    || UpdateState.Kind == UpdateStateKind.Verifying
+                    || UpdateState.Kind == UpdateStateKind.Installing)
+                {
+                    return true;
+                }
+                if (UpdateState.Kind == UpdateStateKind.Available || UpdateState.Kind == UpdateStateKind.Error)
+                {
+                    return !string.Equals(
+                        UpdateState.Release.Version,
+                        Config.SkippedUpdateVersion,
+                        StringComparison.OrdinalIgnoreCase);
+                }
+                return false;
+            }
+        }
 
         public string ProxyBridgeExePath
         {
@@ -81,6 +107,7 @@ namespace ProxyLauncher
             ProxyStatus = ProxyStatus.Checking();
             ActiveScreen = ActiveScreen.Apps();
             PbLogs = new List<ProxyBridgeLogLine>();
+            UpdateState = UpdateState.Idle();
 
             Config = _store.Load();
             if (IsAdmin)
@@ -151,6 +178,14 @@ namespace ProxyLauncher
             };
             _tunPollTimer.Start();
 
+            _updatePollTimer = new DispatcherTimer(DispatcherPriority.Background, _dispatcher);
+            _updatePollTimer.Interval = TimeSpan.FromHours(1.0);
+            _updatePollTimer.Tick += delegate(object s, EventArgs e)
+            {
+                MaybeRunScheduledUpdateCheck();
+            };
+            _updatePollTimer.Start();
+
             NetworkChange.NetworkAddressChanged += OnNetworkChanged;
             NetworkChange.NetworkAvailabilityChanged += OnNetworkAvailabilityChanged;
 
@@ -166,6 +201,24 @@ namespace ProxyLauncher
                 {
                     await ApplyProxyBridgeNowAsync();
                 }
+            });
+
+            // Delayed silent update check 15s after startup so it never slows launch or ProxyBridge setup
+            Task.Run(async delegate()
+            {
+                try
+                {
+                    await Task.Delay(15000);
+                    if (_disposed) return;
+                    RunOnUI(delegate()
+                    {
+                        if (!_disposed && Config.AutoCheckUpdates)
+                        {
+                            CheckForUpdatesAsync(false);
+                        }
+                    });
+                }
+                catch { }
             });
         }
 
@@ -239,21 +292,22 @@ namespace ProxyLauncher
                         int rows = Math.Max(1, (totalTiles + 3) / 4);
                         int visibleRows = Math.Min(rows, 3);
                         double headerHeight = 54;
+                        double updateExtra = ShowUpdateBanner ? 42 : 0;
                         double tunExtra = !string.IsNullOrEmpty(ActiveTunAdapterName) ? 40 : 0;
                         double pbInstallExtra = ShowProxyBridgeInstallBanner ? 40 : 0;
                         double adminExtra = (IsProxyBridgeInstalled && Config.ProxyBridgeEnabled && !IsAdmin) ? 40 : 0;
                         double errorExtra = (PbState.Kind == ProxyBridgeEngineStateKind.Error && IsProxyBridgeInstalled && Config.ProxyBridgeEnabled) ? 44 : 0;
                         double alertExtra = PendingAlert != null ? 66 : 0;
                         double gridHeight = visibleRows * 86 + 22;
-                        return new Size(336, headerHeight + tunExtra + pbInstallExtra + adminExtra + errorExtra + alertExtra + gridHeight);
+                        return new Size(336, headerHeight + updateExtra + tunExtra + pbInstallExtra + adminExtra + errorExtra + alertExtra + gridHeight);
                     case ActiveScreenKind.AddApps:
                         return new Size(364, 440);
                     case ActiveScreenKind.Logs:
                         return new Size(364, 400);
                     case ActiveScreenKind.Settings:
-                        double baseSettingsH = IsProxyBridgeInstalled ? (IsAdmin ? 445 : 490) : 412;
+                        double baseSettingsH = IsProxyBridgeInstalled ? (IsAdmin ? 520 : 550) : 495;
                         if (!IsRunningFromInstallDir) baseSettingsH += 68;
-                        return new Size(336, Math.Min(baseSettingsH, 540));
+                        return new Size(336, Math.Min(baseSettingsH, 560));
                     case ActiveScreenKind.AppDetail:
                         return new Size(336, IsProxyBridgeInstalled ? 390 : 280);
                     default:
@@ -1208,6 +1262,268 @@ namespace ProxyLauncher
             _store.Save(Config);
         }
 
+        // ── Update Check & Auto-Update ───────────────────────────────────────
+
+        private static double CurrentUnixSeconds()
+        {
+            return (DateTime.UtcNow - new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc)).TotalSeconds;
+        }
+
+        private void MaybeRunScheduledUpdateCheck()
+        {
+            if (_disposed || !Config.AutoCheckUpdates) return;
+            if (UpdateState != null && UpdateState.IsBusy) return;
+            double now = CurrentUnixSeconds();
+            if (now - Config.LastUpdateCheckAt >= 86400.0)
+            {
+                CheckForUpdatesAsync(false);
+            }
+        }
+
+        public void SetAutoCheckUpdates(bool enabled)
+        {
+            if (Config.AutoCheckUpdates == enabled) return;
+            Config.AutoCheckUpdates = enabled;
+            SaveConfig();
+            NotifyStateChanged();
+        }
+
+        public void SkipAvailableUpdate()
+        {
+            if (UpdateState == null || UpdateState.Release == null) return;
+            Config.SkippedUpdateVersion = UpdateState.Release.Version;
+            SaveConfig();
+            if (UpdateState.Kind == UpdateStateKind.Error)
+            {
+                UpdateState = UpdateState.Available(UpdateState.Release);
+            }
+            NotifyStateChanged();
+            NotifyPreferredSize();
+        }
+
+        public void OpenUpdateReleaseNotes()
+        {
+            string url = (UpdateState != null && UpdateState.Release != null && !string.IsNullOrEmpty(UpdateState.Release.HtmlUrl))
+                ? UpdateState.Release.HtmlUrl
+                : AppUpdater.ReleasesPageUrl;
+            try
+            {
+                ProcessStartInfo psi = new ProcessStartInfo();
+                psi.FileName = url;
+                psi.UseShellExecute = true;
+                Process.Start(psi);
+            }
+            catch (Exception ex)
+            {
+                ShowToast(ToastKind.Error, "无法打开浏览器：" + ex.Message);
+            }
+        }
+
+        public void CheckForUpdatesAsync(bool manual)
+        {
+            if (_disposed) return;
+            if (UpdateState != null && UpdateState.IsBusy) return;
+
+            UpdateReleaseInfo prevRelease = UpdateState != null ? UpdateState.Release : null;
+            bool wasBannerVisible = ShowUpdateBanner;
+
+            if (_updateCheckCts != null)
+            {
+                try { _updateCheckCts.Cancel(); } catch { }
+            }
+            CancellationTokenSource cts = new CancellationTokenSource();
+            _updateCheckCts = cts;
+
+            if (manual)
+            {
+                UpdateState = UpdateState.Checking(prevRelease);
+                NotifyStateChanged();
+                if (wasBannerVisible != ShowUpdateBanner) NotifyPreferredSize();
+            }
+
+            string currentVer = CurrentVersion;
+            string proxyUrl = Config.ProxyURL;
+            bool proxyOnline = ProxyStatus != null && ProxyStatus.IsOnline;
+
+            Task.Run(async delegate()
+            {
+                UpdateCheckResult res = await AppUpdater.CheckForUpdatesAsync(currentVer, proxyUrl, proxyOnline, cts.Token);
+                if (_disposed || cts.IsCancellationRequested) return;
+
+                RunOnUI(delegate()
+                {
+                    if (_disposed) return;
+                    // Do not overwrite an in-progress download
+                    if (UpdateState != null && (UpdateState.Kind == UpdateStateKind.Downloading
+                        || UpdateState.Kind == UpdateStateKind.Verifying
+                        || UpdateState.Kind == UpdateStateKind.Installing))
+                    {
+                        return;
+                    }
+
+                    bool prevBanner = ShowUpdateBanner;
+                    if (!string.IsNullOrEmpty(res.ErrorMessage))
+                    {
+                        if (manual)
+                        {
+                            UpdateState = UpdateState.Error(res.ErrorMessage, prevRelease);
+                            NotifyStateChanged();
+                            if (prevBanner != ShowUpdateBanner) NotifyPreferredSize();
+                            ShowToast(ToastKind.Error, "检查更新失败：" + res.ErrorMessage);
+                        }
+                        return;
+                    }
+
+                    Config.LastUpdateCheckAt = CurrentUnixSeconds();
+                    if (res.HasUpdate && res.Release != null)
+                    {
+                        if (manual && string.Equals(Config.SkippedUpdateVersion, res.Release.Version, StringComparison.OrdinalIgnoreCase))
+                        {
+                            Config.SkippedUpdateVersion = "";
+                        }
+                        SaveConfig();
+                        UpdateState = UpdateState.Available(res.Release);
+                        NotifyStateChanged();
+                        if (prevBanner != ShowUpdateBanner) NotifyPreferredSize();
+                        if (manual)
+                        {
+                            ShowToast(ToastKind.Info, "发现新版本 v" + res.Release.Version);
+                        }
+                    }
+                    else
+                    {
+                        SaveConfig();
+                        UpdateState = UpdateState.UpToDate();
+                        NotifyStateChanged();
+                        if (prevBanner != ShowUpdateBanner) NotifyPreferredSize();
+                        if (manual)
+                        {
+                            ShowToast(ToastKind.Success, "当前已是最新版本 v" + CurrentVersion);
+                        }
+                    }
+                });
+            });
+        }
+
+        public void StartDownloadAndInstallUpdate()
+        {
+            if (_disposed || UpdateState == null || UpdateState.Release == null || UpdateState.IsBusy)
+            {
+                return;
+            }
+
+            UpdateReleaseInfo release = UpdateState.Release;
+            bool prevBanner = ShowUpdateBanner;
+
+            if (_updateDownloadCts != null)
+            {
+                try { _updateDownloadCts.Cancel(); } catch { }
+            }
+            CancellationTokenSource cts = new CancellationTokenSource();
+            _updateDownloadCts = cts;
+
+            UpdateState = UpdateState.Downloading(release, 0.0, 0, release.AssetSize);
+            NotifyStateChanged();
+            if (prevBanner != ShowUpdateBanner) NotifyPreferredSize();
+
+            string proxyUrl = Config.ProxyURL;
+            bool proxyOnline = ProxyStatus != null && ProxyStatus.IsOnline;
+            string currentVer = CurrentVersion;
+
+            Task.Run(async delegate()
+            {
+                try
+                {
+                    string downloadedExe = await AppUpdater.DownloadAndVerifyAsync(
+                        release,
+                        proxyUrl,
+                        proxyOnline,
+                        delegate(double pct, long downloaded, long total)
+                        {
+                            if (_disposed || cts.IsCancellationRequested) return;
+                            RunOnUI(delegate()
+                            {
+                                if (_disposed || cts.IsCancellationRequested) return;
+                                UpdateState = UpdateState.Downloading(release, pct, downloaded, total);
+                                NotifyStateChanged();
+                            });
+                        },
+                        delegate()
+                        {
+                            if (_disposed || cts.IsCancellationRequested) return;
+                            RunOnUI(delegate()
+                            {
+                                if (_disposed || cts.IsCancellationRequested) return;
+                                UpdateState = UpdateState.Verifying(release);
+                                NotifyStateChanged();
+                            });
+                        },
+                        cts.Token);
+
+                    if (_disposed || cts.IsCancellationRequested)
+                    {
+                        try { if (File.Exists(downloadedExe)) File.Delete(downloadedExe); } catch { }
+                        return;
+                    }
+
+                    RunOnUI(delegate()
+                    {
+                        if (_disposed) return;
+                        UpdateState = UpdateState.Installing(release);
+                        NotifyStateChanged();
+
+                        string installErr;
+                        bool launched = AppUpdater.LaunchSelfUpdateInstaller(
+                            downloadedExe,
+                            AppInstaller.CurrentExePath,
+                            Process.GetCurrentProcess().Id,
+                            currentVer,
+                            out installErr);
+
+                        if (launched)
+                        {
+                            TriggerQuit();
+                        }
+                        else
+                        {
+                            try { if (File.Exists(downloadedExe)) File.Delete(downloadedExe); } catch { }
+                            UpdateState = UpdateState.Error(installErr, release);
+                            NotifyStateChanged();
+                            ShowToast(ToastKind.Error, "启动更新失败：" + installErr);
+                        }
+                    });
+                }
+                catch (OperationCanceledException)
+                {
+                    RunOnUI(delegate()
+                    {
+                        if (_disposed) return;
+                        UpdateState = UpdateState.Available(release);
+                        NotifyStateChanged();
+                        ShowToast(ToastKind.Info, "已取消下载更新");
+                    });
+                }
+                catch (Exception ex)
+                {
+                    RunOnUI(delegate()
+                    {
+                        if (_disposed) return;
+                        UpdateState = UpdateState.Error(ex.Message, release);
+                        NotifyStateChanged();
+                        ShowToast(ToastKind.Error, "更新失败：" + ex.Message);
+                    });
+                }
+            });
+        }
+
+        public void CancelUpdateDownload()
+        {
+            if (_updateDownloadCts != null)
+            {
+                try { _updateDownloadCts.Cancel(); } catch { }
+            }
+        }
+
         // ── App Launch / Restart / Quit ──────────────────────────────────────
 
         public void ActivateOrOpenApp(AppEntry entry)
@@ -1449,8 +1765,17 @@ namespace ProxyLauncher
             try { NetworkChange.NetworkAvailabilityChanged -= OnNetworkAvailabilityChanged; } catch { }
             _runningPollTimer.Stop();
             _tunPollTimer.Stop();
+            _updatePollTimer.Stop();
             CancelPendingReload();
             CancelPendingTunAutoResume();
+            if (_updateCheckCts != null)
+            {
+                try { _updateCheckCts.Cancel(); } catch { }
+            }
+            if (_updateDownloadCts != null)
+            {
+                try { _updateDownloadCts.Cancel(); } catch { }
+            }
             if (_tunDebounceCts != null)
             {
                 try { _tunDebounceCts.Cancel(); } catch { }

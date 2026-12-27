@@ -4,7 +4,7 @@ set -euo pipefail
 APP_NAME="ProxyLauncher"
 CONFIG_DIR="${HOME}/Library/Application Support/${APP_NAME}"
 LAUNCH_AGENTS_DIR="${HOME}/Library/LaunchAgents"
-LABELS=("com.proxylauncher.app" "com.proxylauncher.app")
+LABELS=("com.proxylauncher.app")
 APP_PATHS=("/Applications/${APP_NAME}.app" "${HOME}/Applications/${APP_NAME}.app")
 
 AUTO_YES=false

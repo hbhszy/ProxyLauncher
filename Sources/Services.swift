@@ -1,4 +1,5 @@
 import AppKit
+import CommonCrypto
 import Darwin
 import Foundation
 import SystemConfiguration
@@ -629,7 +630,7 @@ enum LaunchAtLoginManager {
     }
 
     private static var allKnownLabels: [String] {
-        let list = [label, "com.proxylauncher.app", "com.proxylauncher.app"]
+        let list = [label, "com.proxylauncher.app"]
         var seen = Set<String>()
         return list.filter { seen.insert($0).inserted }
     }
@@ -718,5 +719,678 @@ enum LaunchAtLoginManager {
                 return .failure(error)
             }
         }
+    }
+}
+
+// MARK: - 自动更新检查与原地热替换
+
+enum UpdateCheckResult: Sendable {
+    case upToDate
+    case available(UpdateReleaseInfo)
+    case failed(String)
+}
+
+struct UpdateError: LocalizedError, Sendable {
+    let message: String
+    var errorDescription: String? { message }
+}
+
+private final class UpdateDownloadSessionDelegate: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
+    private let destinationURL: URL
+    private let fallbackTotalBytes: Int64
+    private let onProgress: @Sendable (Double, Int64, Int64) -> Void
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<URL, Error>?
+    private var lastReportTime: Date = .distantPast
+    private var moveError: Error?
+
+    init(
+        destinationURL: URL,
+        fallbackTotalBytes: Int64,
+        onProgress: @escaping @Sendable (Double, Int64, Int64) -> Void
+    ) {
+        self.destinationURL = destinationURL
+        self.fallbackTotalBytes = fallbackTotalBytes
+        self.onProgress = onProgress
+    }
+
+    func attachContinuation(_ cont: CheckedContinuation<URL, Error>) {
+        lock.lock()
+        continuation = cont
+        lock.unlock()
+    }
+
+    func finishOnce(_ result: Result<URL, Error>) {
+        lock.lock()
+        let cont = continuation
+        continuation = nil
+        lock.unlock()
+        guard let cont else { return }
+        switch result {
+        case let .success(url):
+            cont.resume(returning: url)
+        case let .failure(err):
+            cont.resume(throwing: err)
+        }
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        downloadTask: URLSessionDownloadTask,
+        didWriteData bytesWritten: Int64,
+        totalBytesWritten: Int64,
+        totalBytesExpectedToWrite: Int64
+    ) {
+        let now = Date()
+        lock.lock()
+        let shouldReport = now.timeIntervalSince(lastReportTime) >= 0.12
+        if shouldReport {
+            lastReportTime = now
+        }
+        lock.unlock()
+        guard shouldReport else { return }
+
+        let total = totalBytesExpectedToWrite > 0 ? totalBytesExpectedToWrite : fallbackTotalBytes
+        let progress = total > 0 ? min(1.0, max(0.0, Double(totalBytesWritten) / Double(total))) : 0.0
+        onProgress(progress, totalBytesWritten, total)
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        downloadTask: URLSessionDownloadTask,
+        didFinishDownloadingTo location: URL
+    ) {
+        let fm = FileManager.default
+        do {
+            if fm.fileExists(atPath: destinationURL.path) {
+                try fm.removeItem(at: destinationURL)
+            }
+            try fm.moveItem(at: location, to: destinationURL)
+            let attrs = try? fm.attributesOfItem(atPath: destinationURL.path)
+            let finalSize = (attrs?[.size] as? NSNumber)?.int64Value ?? fallbackTotalBytes
+            onProgress(1.0, finalSize, max(finalSize, fallbackTotalBytes))
+        } catch {
+            lock.lock()
+            moveError = error
+            lock.unlock()
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        if let error {
+            let nsErr = error as NSError
+            if nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled {
+                finishOnce(.failure(CancellationError()))
+            } else {
+                finishOnce(.failure(UpdateError(message: "下载失败：\(error.localizedDescription)")))
+            }
+            return
+        }
+
+        if let httpResp = task.response as? HTTPURLResponse, !(200...299).contains(httpResp.statusCode) {
+            finishOnce(.failure(UpdateError(message: "下载返回异常（HTTP \(httpResp.statusCode)）")))
+            return
+        }
+
+        lock.lock()
+        let err = moveError
+        lock.unlock()
+        if let err {
+            finishOnce(.failure(UpdateError(message: "保存下载文件失败：\(err.localizedDescription)")))
+        } else {
+            finishOnce(.success(destinationURL))
+        }
+    }
+}
+
+private final class ActiveDownloadTaskBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var task: URLSessionDownloadTask?
+    private var cancelled = false
+
+    func set(_ task: URLSessionDownloadTask) {
+        lock.lock()
+        let alreadyCancelled = cancelled
+        self.task = task
+        lock.unlock()
+        if alreadyCancelled {
+            task.cancel()
+        }
+    }
+
+    func cancel() {
+        lock.lock()
+        cancelled = true
+        let current = task
+        lock.unlock()
+        current?.cancel()
+    }
+}
+
+enum AppUpdater {
+    static let latestReleaseAPIURL = "https://api.github.com/repos/hbhszy/ProxyLauncher/releases/latest"
+    static let releasesPageURL = "https://github.com/hbhszy/ProxyLauncher/releases/latest"
+
+    static var currentVersion: String {
+        if let raw = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String, !raw.isEmpty {
+            return normalizeVersion(raw)
+        }
+        return "1.1.0"
+    }
+
+    static func normalizeVersion(_ raw: String) -> String {
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if s.hasPrefix("v") || s.hasPrefix("V") {
+            s.removeFirst()
+        }
+        if let idx = s.firstIndex(of: "-") {
+            s = String(s[..<idx])
+        }
+        if let idx = s.firstIndex(of: "+") {
+            s = String(s[..<idx])
+        }
+        let parts = s.split(separator: ".").map { Int($0) ?? 0 }
+        let major = parts.count > 0 ? parts[0] : 0
+        let minor = parts.count > 1 ? parts[1] : 0
+        let patch = parts.count > 2 ? parts[2] : 0
+        return "\(major).\(minor).\(patch)"
+    }
+
+    static func compareVersions(_ lhs: String, _ rhs: String) -> Int {
+        let a = normalizeVersion(lhs).split(separator: ".").map { Int($0) ?? 0 }
+        let b = normalizeVersion(rhs).split(separator: ".").map { Int($0) ?? 0 }
+        for i in 0..<3 {
+            let av = i < a.count ? a[i] : 0
+            let bv = i < b.count ? b[i] : 0
+            if av != bv {
+                return av < bv ? -1 : 1
+            }
+        }
+        return 0
+    }
+
+    private static func isTrustedGitHubURL(_ raw: String) -> Bool {
+        guard let url = URL(string: raw),
+              url.scheme?.lowercased() == "https",
+              let host = url.host?.lowercased() else {
+            return false
+        }
+        return host == "github.com"
+            || host == "api.github.com"
+            || host.hasSuffix(".github.com")
+            || host.hasSuffix(".githubusercontent.com")
+    }
+
+    private static func makeProxyDictionary(rawProxyURL: String) -> [AnyHashable: Any]? {
+        let normalized = ProxyURLParser.normalize(rawProxyURL)
+        guard !normalized.isEmpty,
+              let components = URLComponents(string: normalized),
+              let host = components.host, !host.isEmpty else {
+            return nil
+        }
+        let scheme = (components.scheme ?? "http").lowercased()
+        let port = components.port ?? (scheme == "https" ? 443 : (scheme.hasPrefix("socks") ? 1080 : 80))
+        guard port > 0 && port <= 65535 else { return nil }
+
+        if scheme.hasPrefix("socks") {
+            return [
+                "SOCKSEnable": 1,
+                "SOCKSProxy": host,
+                "SOCKSPort": port
+            ]
+        }
+        return [
+            "HTTPEnable": 1,
+            "HTTPProxy": host,
+            "HTTPPort": port,
+            "HTTPSEnable": 1,
+            "HTTPSProxy": host,
+            "HTTPSPort": port
+        ]
+    }
+
+    private static func makeSessionConfig(proxyURL: String?, useProxy: Bool, timeout: TimeInterval) -> URLSessionConfiguration {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = timeout
+        cfg.timeoutIntervalForResource = max(timeout, 300)
+        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+        if useProxy, let raw = proxyURL, let dict = makeProxyDictionary(rawProxyURL: raw) {
+            cfg.connectionProxyDictionary = dict
+        }
+        return cfg
+    }
+
+    private static func executeWithProxyFallback<T>(
+        proxyURL: String,
+        proxyOnline: Bool,
+        timeout: TimeInterval,
+        operation: (URLSessionConfiguration) async throws -> T
+    ) async throws -> T {
+        if proxyOnline, makeProxyDictionary(rawProxyURL: proxyURL) != nil {
+            let proxyCfg = makeSessionConfig(proxyURL: proxyURL, useProxy: true, timeout: timeout)
+            do {
+                return try await operation(proxyCfg)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                try Task.checkCancellation()
+            }
+        }
+        let directCfg = makeSessionConfig(proxyURL: nil, useProxy: false, timeout: timeout)
+        return try await operation(directCfg)
+    }
+
+    private static func fetchData(urlString: String, config: URLSessionConfiguration) async throws -> Data {
+        guard let url = URL(string: urlString) else {
+            throw UpdateError(message: "无效的请求地址")
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.setValue("ProxyLauncher/\(currentVersion)", forHTTPHeaderField: "User-Agent")
+        request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+
+        let session = URLSession(configuration: config)
+        defer { session.finishTasksAndInvalidate() }
+
+        let (data, response) = try await session.data(for: request)
+        if let httpResp = response as? HTTPURLResponse, !(200...299).contains(httpResp.statusCode) {
+            if httpResp.statusCode == 403 {
+                throw UpdateError(message: "GitHub API 访问受限（HTTP 403），请稍后再试")
+            }
+            if httpResp.statusCode == 404 {
+                throw UpdateError(message: "未找到可用的正式发行版（HTTP 404，若仓库为私有请先设为公开）")
+            }
+            throw UpdateError(message: "服务器返回异常（HTTP \(httpResp.statusCode)）")
+        }
+        return data
+    }
+
+    static func checkForUpdates(
+        currentVersion: String,
+        proxyURL: String,
+        proxyOnline: Bool
+    ) async -> UpdateCheckResult {
+        do {
+            let data = try await executeWithProxyFallback(proxyURL: proxyURL, proxyOnline: proxyOnline, timeout: 15) { cfg in
+                try await fetchData(urlString: latestReleaseAPIURL, config: cfg)
+            }
+
+            guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                return .failed("无法解析 GitHub Release 响应")
+            }
+
+            if (root["draft"] as? Bool) == true || (root["prerelease"] as? Bool) == true {
+                return .upToDate
+            }
+
+            let tagName = (root["tag_name"] as? String) ?? ""
+            let remoteVersion = normalizeVersion(tagName)
+            if compareVersions(remoteVersion, currentVersion) <= 0 {
+                return .upToDate
+            }
+
+            let rawHtml = (root["html_url"] as? String) ?? ""
+            let htmlURL = isTrustedGitHubURL(rawHtml) ? rawHtml : releasesPageURL
+
+            let expectedExactZip = "ProxyLauncher-\(remoteVersion)-macos-universal.zip"
+            var assetName = ""
+            var assetURL = ""
+            var assetSize: Int64 = 0
+            var checksumsURL = ""
+
+            if let assets = root["assets"] as? [[String: Any]] {
+                for item in assets {
+                    let name = (item["name"] as? String) ?? ""
+                    let dl = (item["browser_download_url"] as? String) ?? ""
+                    let size = (item["size"] as? NSNumber)?.int64Value ?? 0
+
+                    if name.caseInsensitiveCompare("checksums-sha256.txt") == .orderedSame {
+                        checksumsURL = dl
+                    } else if name.caseInsensitiveCompare(expectedExactZip) == .orderedSame {
+                        assetName = name
+                        assetURL = dl
+                        assetSize = size
+                    } else if assetURL.isEmpty
+                        && name.lowercased().hasSuffix(".zip")
+                        && name.lowercased().contains("macos") {
+                        assetName = name
+                        assetURL = dl
+                        assetSize = size
+                    }
+                }
+            }
+
+            guard !assetURL.isEmpty, isTrustedGitHubURL(assetURL) else {
+                return .failed("新版本 v\(remoteVersion) 尚未发布 macOS 更新包")
+            }
+            guard !checksumsURL.isEmpty, isTrustedGitHubURL(checksumsURL) else {
+                return .failed("新版本 v\(remoteVersion) 缺少 SHA-256 校验文件，已阻止自动更新")
+            }
+
+            let info = UpdateReleaseInfo(
+                version: remoteVersion,
+                tagName: tagName.isEmpty ? "v\(remoteVersion)" : tagName,
+                htmlURL: htmlURL,
+                assetName: assetName,
+                assetDownloadURL: assetURL,
+                assetSize: assetSize,
+                checksumsDownloadURL: checksumsURL
+            )
+            return .available(info)
+        } catch is CancellationError {
+            return .failed("已取消检查更新")
+        } catch {
+            return .failed(error.localizedDescription)
+        }
+    }
+
+    static func parseExpectedSHA256(checksumsText: String, targetAssetName: String) -> String? {
+        for rawLine in checksumsText.split(whereSeparator: \.isNewline) {
+            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard line.count >= 66 else { continue }
+            guard let wsIdx = line.firstIndex(where: { $0.isWhitespace }) else { continue }
+            let hash = String(line[..<wsIdx])
+            guard hash.count == 64, hash.allSatisfy({ $0.isHexDigit }) else { continue }
+            var filePart = String(line[wsIdx...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if filePart.hasPrefix("*") {
+                filePart.removeFirst()
+                filePart = filePart.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            let fileName = URL(fileURLWithPath: filePart).lastPathComponent
+            if fileName.caseInsensitiveCompare(targetAssetName) == .orderedSame {
+                return hash.lowercased()
+            }
+        }
+        return nil
+    }
+
+    static func sha256Hex(ofFileAt url: URL) throws -> String {
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+
+        var ctx = CC_SHA256_CTX()
+        CC_SHA256_Init(&ctx)
+
+        while true {
+            let chunk = try handle.read(upToCount: 65536) ?? Data()
+            if chunk.isEmpty { break }
+            chunk.withUnsafeBytes { rawBuf in
+                if let base = rawBuf.baseAddress {
+                    CC_SHA256_Update(&ctx, base, CC_LONG(rawBuf.count))
+                }
+            }
+        }
+
+        var digest = [UInt8](repeating: 0, count: Int(CC_SHA256_DIGEST_LENGTH))
+        CC_SHA256_Final(&digest, &ctx)
+        return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
+    private static func downloadFile(
+        urlString: String,
+        destinationURL: URL,
+        fallbackTotalBytes: Int64,
+        config: URLSessionConfiguration,
+        onProgress: @escaping @Sendable (Double, Int64, Int64) -> Void
+    ) async throws -> URL {
+        guard let url = URL(string: urlString) else {
+            throw UpdateError(message: "无效的下载地址")
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.setValue("ProxyLauncher/\(currentVersion)", forHTTPHeaderField: "User-Agent")
+
+        let delegate = UpdateDownloadSessionDelegate(
+            destinationURL: destinationURL,
+            fallbackTotalBytes: fallbackTotalBytes,
+            onProgress: onProgress
+        )
+        let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
+        let taskBox = ActiveDownloadTaskBox()
+
+        defer { session.finishTasksAndInvalidate() }
+
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { cont in
+                delegate.attachContinuation(cont)
+                let task = session.downloadTask(with: request)
+                taskBox.set(task)
+                task.resume()
+            }
+        } onCancel: {
+            taskBox.cancel()
+        }
+    }
+
+    static func downloadAndVerify(
+        release: UpdateReleaseInfo,
+        proxyURL: String,
+        proxyOnline: Bool,
+        onProgress: @escaping @Sendable (Double, Int64, Int64) -> Void,
+        onVerifying: @escaping @Sendable () -> Void
+    ) async throws -> (stageDir: URL, zipURL: URL) {
+        guard isTrustedGitHubURL(release.assetDownloadURL), isTrustedGitHubURL(release.checksumsDownloadURL) else {
+            throw UpdateError(message: "更新下载地址无效或不安全")
+        }
+
+        let checksumsData = try await executeWithProxyFallback(proxyURL: proxyURL, proxyOnline: proxyOnline, timeout: 15) { cfg in
+            try await fetchData(urlString: release.checksumsDownloadURL, config: cfg)
+        }
+        let checksumsText = String(data: checksumsData, encoding: .utf8) ?? ""
+        guard let expectedSHA = parseExpectedSHA256(checksumsText: checksumsText, targetAssetName: release.assetName) else {
+            throw UpdateError(message: "checksums-sha256.txt 中缺少 \(release.assetName) 的哈希记录")
+        }
+
+        let fm = FileManager.default
+        let stageDir = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+            .appendingPathComponent("ProxyLauncher-update-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: stageDir, withIntermediateDirectories: true)
+        let zipURL = stageDir.appendingPathComponent(release.assetName)
+
+        do {
+            _ = try await executeWithProxyFallback(proxyURL: proxyURL, proxyOnline: proxyOnline, timeout: 25) { cfg in
+                try await downloadFile(
+                    urlString: release.assetDownloadURL,
+                    destinationURL: zipURL,
+                    fallbackTotalBytes: release.assetSize,
+                    config: cfg,
+                    onProgress: onProgress
+                )
+            }
+
+            try Task.checkCancellation()
+            onVerifying()
+
+            let actualSHA = try sha256Hex(ofFileAt: zipURL)
+            guard actualSHA.caseInsensitiveCompare(expectedSHA) == .orderedSame else {
+                throw UpdateError(message: "安装包 SHA-256 校验失败，已中止更新")
+            }
+
+            return (stageDir, zipURL)
+        } catch {
+            try? fm.removeItem(at: stageDir)
+            throw error
+        }
+    }
+
+    static func validateInstallTarget() -> Result<URL, UpdateError> {
+        let bundleURL = Bundle.main.bundleURL.standardizedFileURL
+        guard bundleURL.pathExtension.lowercased() == "app" else {
+            return .failure(UpdateError(message: "当前并非从 .app 应用包运行，请前往 Releases 下载更新"))
+        }
+
+        let isReadOnlyVolume = (try? bundleURL.resourceValues(forKeys: [.volumeIsReadOnlyKey]).volumeIsReadOnly) ?? false
+        if isReadOnlyVolume || bundleURL.path.hasPrefix("/Volumes/") {
+            return .failure(UpdateError(message: "当前正从只读镜像运行，请先将 ProxyLauncher 拖入「应用程序」文件夹后再更新"))
+        }
+
+        return .success(bundleURL)
+    }
+
+    static func installFromVerifiedZip(
+        stageDir: URL,
+        zipURL: URL,
+        previousVersion: String
+    ) async -> Result<Void, UpdateError> {
+        switch validateInstallTarget() {
+        case let .failure(err):
+            try? FileManager.default.removeItem(at: stageDir)
+            return .failure(err)
+        case let .success(targetAppURL):
+            return await Task.detached(priority: .userInitiated) {
+                let fm = FileManager.default
+                let extractDir = stageDir.appendingPathComponent("extracted", isDirectory: true)
+                do {
+                    try fm.createDirectory(at: extractDir, withIntermediateDirectories: true)
+
+                    let ditto = Process()
+                    ditto.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
+                    ditto.arguments = ["-x", "-k", zipURL.path, extractDir.path]
+                    let errPipe = Pipe()
+                    ditto.standardError = errPipe
+                    ditto.standardOutput = Pipe()
+                    try ditto.run()
+                    ditto.waitUntilExit()
+                    guard ditto.terminationStatus == 0 else {
+                        let msg = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?
+                            .trimmingCharacters(in: .whitespacesAndNewlines) ?? "解压失败"
+                        try? fm.removeItem(at: stageDir)
+                        return .failure(UpdateError(message: "解压更新包失败：\(msg)"))
+                    }
+
+                    let newAppURL = extractDir.appendingPathComponent("ProxyLauncher.app")
+                    let newBinURL = newAppURL.appendingPathComponent("Contents/MacOS/ProxyLauncher")
+                    guard fm.fileExists(atPath: newBinURL.path) else {
+                        try? fm.removeItem(at: stageDir)
+                        return .failure(UpdateError(message: "更新包结构异常，缺少 ProxyLauncher.app"))
+                    }
+
+                    let scriptURL = stageDir.appendingPathComponent("apply_update.sh")
+                    let scriptContent = """
+                    #!/bin/sh
+                    set -u
+                    OLD_PID="$1"
+                    TARGET_APP="$2"
+                    NEW_APP="$3"
+                    STAGE_DIR="$4"
+                    OLD_VER="$5"
+                    TARGET_USER="$6"
+                    BACKUP_APP="${TARGET_APP}.backup-$$"
+
+                    i=0
+                    while [ "$i" -lt 100 ]; do
+                      if ! kill -0 "$OLD_PID" 2>/dev/null; then
+                        break
+                      fi
+                      sleep 0.15
+                      i=$((i + 1))
+                    done
+                    sleep 0.25
+
+                    if [ -e "$TARGET_APP" ]; then
+                      if ! mv "$TARGET_APP" "$BACKUP_APP"; then
+                        rm -rf "$STAGE_DIR"
+                        exit 1
+                      fi
+                    fi
+
+                    if mv "$NEW_APP" "$TARGET_APP"; then
+                      /usr/bin/xattr -cr "$TARGET_APP" 2>/dev/null || true
+                      rm -rf "$BACKUP_APP" "$STAGE_DIR"
+                      if [ "$(id -u)" -eq 0 ] && [ -n "$TARGET_USER" ] && [ "$TARGET_USER" != "root" ]; then
+                        /usr/bin/sudo -u "$TARGET_USER" /usr/bin/open -n "$TARGET_APP" --args --updated-from "$OLD_VER" >/dev/null 2>&1 || true
+                      else
+                        /usr/bin/open -n "$TARGET_APP" --args --updated-from "$OLD_VER" >/dev/null 2>&1 || true
+                      fi
+                      exit 0
+                    else
+                      if [ -e "$BACKUP_APP" ]; then
+                        mv "$BACKUP_APP" "$TARGET_APP" 2>/dev/null || true
+                      fi
+                      rm -rf "$STAGE_DIR"
+                      if [ "$(id -u)" -eq 0 ] && [ -n "$TARGET_USER" ] && [ "$TARGET_USER" != "root" ]; then
+                        /usr/bin/sudo -u "$TARGET_USER" /usr/bin/open -n "$TARGET_APP" >/dev/null 2>&1 || true
+                      else
+                        /usr/bin/open -n "$TARGET_APP" >/dev/null 2>&1 || true
+                      fi
+                      exit 1
+                    fi
+                    """
+                    try scriptContent.write(to: scriptURL, atomically: true, encoding: .utf8)
+                    try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: scriptURL.path)
+
+                    let oldPid = String(ProcessInfo.processInfo.processIdentifier)
+                    let userName = NSUserName()
+                    let parentDir = targetAppURL.deletingLastPathComponent().path
+                    let isWritable = fm.isWritableFile(atPath: parentDir) && fm.isWritableFile(atPath: targetAppURL.path)
+
+                    if isWritable {
+                        let helper = Process()
+                        helper.executableURL = URL(fileURLWithPath: "/bin/sh")
+                        helper.arguments = [
+                            scriptURL.path,
+                            oldPid,
+                            targetAppURL.path,
+                            newAppURL.path,
+                            stageDir.path,
+                            previousVersion,
+                            userName
+                        ]
+                        helper.standardInput = FileHandle.nullDevice
+                        helper.standardOutput = FileHandle.nullDevice
+                        helper.standardError = FileHandle.nullDevice
+                        try helper.run()
+                        return .success(())
+                    } else {
+                        let shellCmd = [
+                            "nohup", "/bin/sh",
+                            shellSingleQuote(scriptURL.path),
+                            shellSingleQuote(oldPid),
+                            shellSingleQuote(targetAppURL.path),
+                            shellSingleQuote(newAppURL.path),
+                            shellSingleQuote(stageDir.path),
+                            shellSingleQuote(previousVersion),
+                            shellSingleQuote(userName),
+                            ">/dev/null 2>&1 &"
+                        ].joined(separator: " ")
+
+                        let appleScript = "do shell script \"\(escapeForAppleScript(shellCmd))\" with administrator privileges"
+                        let osascript = Process()
+                        osascript.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+                        osascript.arguments = ["-e", appleScript]
+                        let osaErr = Pipe()
+                        osascript.standardError = osaErr
+                        osascript.standardOutput = Pipe()
+                        try osascript.run()
+                        osascript.waitUntilExit()
+
+                        if osascript.terminationStatus == 0 {
+                            return .success(())
+                        } else {
+                            try? fm.removeItem(at: stageDir)
+                            let errText = String(data: osaErr.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?
+                                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                            if errText.contains("-128") || errText.lowercased().contains("canceled") || errText.lowercased().contains("cancelled") {
+                                return .failure(UpdateError(message: "已取消管理员授权，可前往 Releases 手动下载更新"))
+                            }
+                            return .failure(UpdateError(message: errText.isEmpty ? "管理员授权替换失败" : errText))
+                        }
+                    }
+                } catch {
+                    try? fm.removeItem(at: stageDir)
+                    return .failure(UpdateError(message: error.localizedDescription))
+                }
+            }.value
+        }
+    }
+
+    private static func shellSingleQuote(_ value: String) -> String {
+        "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+
+    private static func escapeForAppleScript(_ value: String) -> String {
+        value
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
     }
 }

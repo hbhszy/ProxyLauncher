@@ -120,6 +120,11 @@ struct ProxyConfig: Codable, Equatable {
     var managedAppPaths: [String] = []
     var managedAppsInitialized: Bool = false
 
+    // 自动更新配置
+    var autoCheckUpdates: Bool = true
+    var skippedUpdateVersion: String = ""
+    var lastUpdateCheckAt: TimeInterval = 0
+
     static let defaultConfig = ProxyConfig()
 
     init(
@@ -140,7 +145,10 @@ struct ProxyConfig: Codable, Equatable {
         proxyBridgeInitialized: Bool = false,
         proxyBridgeCustomDir: String = "",
         managedAppPaths: [String] = [],
-        managedAppsInitialized: Bool = false
+        managedAppsInitialized: Bool = false,
+        autoCheckUpdates: Bool = true,
+        skippedUpdateVersion: String = "",
+        lastUpdateCheckAt: TimeInterval = 0
     ) {
         self.proxyURL = proxyURL
         self.noProxy = noProxy
@@ -160,6 +168,9 @@ struct ProxyConfig: Codable, Equatable {
         self.proxyBridgeCustomDir = proxyBridgeCustomDir
         self.managedAppPaths = managedAppPaths
         self.managedAppsInitialized = managedAppsInitialized
+        self.autoCheckUpdates = autoCheckUpdates
+        self.skippedUpdateVersion = skippedUpdateVersion
+        self.lastUpdateCheckAt = lastUpdateCheckAt
     }
 
     init(from decoder: Decoder) throws {
@@ -182,6 +193,9 @@ struct ProxyConfig: Codable, Equatable {
         proxyBridgeCustomDir = try c.decodeIfPresent(String.self, forKey: .proxyBridgeCustomDir) ?? ""
         managedAppPaths = try c.decodeIfPresent([String].self, forKey: .managedAppPaths) ?? []
         managedAppsInitialized = try c.decodeIfPresent(Bool.self, forKey: .managedAppsInitialized) ?? false
+        autoCheckUpdates = try c.decodeIfPresent(Bool.self, forKey: .autoCheckUpdates) ?? true
+        skippedUpdateVersion = try c.decodeIfPresent(String.self, forKey: .skippedUpdateVersion) ?? ""
+        lastUpdateCheckAt = try c.decodeIfPresent(TimeInterval.self, forKey: .lastUpdateCheckAt) ?? 0
     }
 }
 
@@ -250,6 +264,48 @@ struct ToastMessage: Equatable {
     let id = UUID()
     let kind: Kind
     let text: String
+}
+
+struct UpdateReleaseInfo: Equatable, Sendable {
+    let version: String
+    let tagName: String
+    let htmlURL: String
+    let assetName: String
+    let assetDownloadURL: String
+    let assetSize: Int64
+    let checksumsDownloadURL: String
+}
+
+enum UpdateState: Equatable {
+    case idle
+    case checking(previousRelease: UpdateReleaseInfo?)
+    case upToDate
+    case available(UpdateReleaseInfo)
+    case downloading(release: UpdateReleaseInfo, progress: Double, downloaded: Int64, total: Int64)
+    case verifying(UpdateReleaseInfo)
+    case installing(UpdateReleaseInfo)
+    case error(message: String, previousRelease: UpdateReleaseInfo?)
+
+    var release: UpdateReleaseInfo? {
+        switch self {
+        case let .checking(prev): return prev
+        case let .available(rel): return rel
+        case let .downloading(rel, _, _, _): return rel
+        case let .verifying(rel): return rel
+        case let .installing(rel): return rel
+        case let .error(_, prev): return prev
+        case .idle, .upToDate: return nil
+        }
+    }
+
+    var isBusy: Bool {
+        switch self {
+        case .checking, .downloading, .verifying, .installing:
+            return true
+        case .idle, .upToDate, .available, .error:
+            return false
+        }
+    }
 }
 
 final class ConfigStore {

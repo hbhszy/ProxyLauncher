@@ -2,10 +2,16 @@ using System;
 using System.Collections;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Globalization;
 using System.IO;
+using System.Net;
 using System.Net.NetworkInformation;
 using System.Net.Sockets;
+using System.Security.Cryptography;
+using System.Text;
+using System.Threading;
 using System.Threading.Tasks;
+using System.Web.Script.Serialization;
 using System.Windows;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
@@ -2333,6 +2339,807 @@ namespace ProxyLauncher
                 Process.Start(psi);
             }
             catch { }
+        }
+    }
+
+    public sealed class UpdateCheckResult
+    {
+        public bool HasUpdate { get; private set; }
+        public UpdateReleaseInfo Release { get; private set; }
+        public string ErrorMessage { get; private set; }
+
+        private UpdateCheckResult(bool hasUpdate, UpdateReleaseInfo release, string err)
+        {
+            HasUpdate = hasUpdate;
+            Release = release;
+            ErrorMessage = err ?? "";
+        }
+
+        public static UpdateCheckResult UpToDate()
+        {
+            return new UpdateCheckResult(false, null, "");
+        }
+
+        public static UpdateCheckResult Available(UpdateReleaseInfo release)
+        {
+            return new UpdateCheckResult(true, release, "");
+        }
+
+        public static UpdateCheckResult Failed(string err)
+        {
+            return new UpdateCheckResult(false, null, err);
+        }
+    }
+
+    public static class AppUpdater
+    {
+        public const string RepoOwner = "hbhszy";
+        public const string RepoName = "ProxyLauncher";
+        public const string LatestReleaseApiUrl = "https://api.github.com/repos/hbhszy/ProxyLauncher/releases/latest";
+        public const string ReleasesPageUrl = "https://github.com/hbhszy/ProxyLauncher/releases/latest";
+
+        private static bool _tlsInitialized;
+
+        private static void EnsureTls12()
+        {
+            if (_tlsInitialized) return;
+            _tlsInitialized = true;
+            try
+            {
+                // 3072 = SecurityProtocolType.Tls12, 768 = SecurityProtocolType.Tls11
+                ServicePointManager.SecurityProtocol |= (SecurityProtocolType)3072 | (SecurityProtocolType)768;
+            }
+            catch { }
+        }
+
+        public static string NormalizeVersion(string raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) return "0.0.0";
+            string s = raw.Trim();
+            if (s.StartsWith("v", StringComparison.OrdinalIgnoreCase))
+            {
+                s = s.Substring(1);
+            }
+            int dash = s.IndexOf('-');
+            if (dash > 0) s = s.Substring(0, dash);
+            int plus = s.IndexOf('+');
+            if (plus > 0) s = s.Substring(0, plus);
+
+            string[] parts = s.Split('.');
+            int major = 0, minor = 0, patch = 0;
+            if (parts.Length > 0) int.TryParse(parts[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out major);
+            if (parts.Length > 1) int.TryParse(parts[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out minor);
+            if (parts.Length > 2) int.TryParse(parts[2], NumberStyles.Integer, CultureInfo.InvariantCulture, out patch);
+            return string.Format(CultureInfo.InvariantCulture, "{0}.{1}.{2}", major, minor, patch);
+        }
+
+        public static int CompareVersions(string left, string right)
+        {
+            int[] a = ParseVersionTriplet(left);
+            int[] b = ParseVersionTriplet(right);
+            for (int i = 0; i < 3; i++)
+            {
+                if (a[i] != b[i]) return a[i] < b[i] ? -1 : 1;
+            }
+            return 0;
+        }
+
+        private static int[] ParseVersionTriplet(string raw)
+        {
+            int[] result = new int[3];
+            string norm = NormalizeVersion(raw);
+            string[] parts = norm.Split('.');
+            for (int i = 0; i < 3 && i < parts.Length; i++)
+            {
+                int val;
+                if (int.TryParse(parts[i], NumberStyles.Integer, CultureInfo.InvariantCulture, out val))
+                {
+                    result[i] = val;
+                }
+            }
+            return result;
+        }
+
+        private static bool IsTrustedGitHubUrl(string url)
+        {
+            Uri uri;
+            if (!Uri.TryCreate(url, UriKind.Absolute, out uri)) return false;
+            if (!string.Equals(uri.Scheme, "https", StringComparison.OrdinalIgnoreCase)) return false;
+            string host = (uri.Host ?? "").ToLowerInvariant();
+            return host == "github.com"
+                || host == "api.github.com"
+                || host.EndsWith(".github.com")
+                || host.EndsWith(".githubusercontent.com");
+        }
+
+        private static IWebProxy BuildLocalProxy(string rawProxyUrl)
+        {
+            string host;
+            int port;
+            string norm;
+            if (!ProxyURLParser.TryParseHostPort(rawProxyUrl, out host, out port, out norm))
+            {
+                return null;
+            }
+            try
+            {
+                Uri proxyUri = new Uri(string.Format(CultureInfo.InvariantCulture, "http://{0}:{1}", host, port));
+                return new WebProxy(proxyUri, false);
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        private static async Task<T> ExecuteWithProxyFallbackAsync<T>(
+            string proxyUrl,
+            bool proxyOnline,
+            CancellationToken ct,
+            Func<IWebProxy, Task<T>> action)
+        {
+            EnsureTls12();
+            IWebProxy localProxy = proxyOnline ? BuildLocalProxy(proxyUrl) : null;
+            if (localProxy != null)
+            {
+                try
+                {
+                    return await action(localProxy);
+                }
+                catch (OperationCanceledException)
+                {
+                    throw;
+                }
+                catch
+                {
+                    ct.ThrowIfCancellationRequested();
+                }
+            }
+            return await action(WebRequest.GetSystemWebProxy());
+        }
+
+        private static async Task<string> FetchStringAsync(string url, IWebProxy proxy, int timeoutMs, CancellationToken ct)
+        {
+            HttpWebRequest req = (HttpWebRequest)WebRequest.Create(url);
+            req.Method = "GET";
+            req.UserAgent = "ProxyLauncher/" + AppInstaller.AppVersionString;
+            req.Accept = "application/vnd.github+json";
+            req.Timeout = timeoutMs;
+            req.ReadWriteTimeout = timeoutMs;
+            req.AllowAutoRedirect = true;
+            req.Proxy = proxy;
+
+            using (ct.Register(delegate() { try { req.Abort(); } catch { } }))
+            {
+                try
+                {
+                    using (WebResponse resp = await req.GetResponseAsync())
+                    using (Stream stream = resp.GetResponseStream())
+                    using (StreamReader reader = new StreamReader(stream, Encoding.UTF8))
+                    {
+                        return await reader.ReadToEndAsync();
+                    }
+                }
+                catch (WebException ex)
+                {
+                    if (ct.IsCancellationRequested)
+                    {
+                        throw new OperationCanceledException(ct);
+                    }
+                    HttpWebResponse httpResp = ex.Response as HttpWebResponse;
+                    if (httpResp != null)
+                    {
+                        int code = (int)httpResp.StatusCode;
+                        if (code == 403)
+                        {
+                            throw new InvalidOperationException("GitHub API 访问受限（HTTP 403），请稍后再试");
+                        }
+                        if (code == 404)
+                        {
+                            throw new InvalidOperationException("未找到可用的正式发行版（HTTP 404，若仓库为私有请先设为公开）");
+                        }
+                        throw new InvalidOperationException(string.Format("服务器返回异常（HTTP {0}）", code));
+                    }
+                    throw new InvalidOperationException(ex.Message);
+                }
+            }
+        }
+
+        public static async Task<UpdateCheckResult> CheckForUpdatesAsync(
+            string currentVersion,
+            string proxyUrl,
+            bool proxyOnline,
+            CancellationToken ct)
+        {
+            try
+            {
+                string json = await ExecuteWithProxyFallbackAsync(proxyUrl, proxyOnline, ct, delegate(IWebProxy proxy)
+                {
+                    return FetchStringAsync(LatestReleaseApiUrl, proxy, 15000, ct);
+                });
+
+                JavaScriptSerializer ser = new JavaScriptSerializer();
+                ser.MaxJsonLength = 4 * 1024 * 1024;
+                Dictionary<string, object> root = ser.DeserializeObject(json) as Dictionary<string, object>;
+                if (root == null)
+                {
+                    return UpdateCheckResult.Failed("无法解析 GitHub Release 响应");
+                }
+
+                if (ReadJsonBool(root, "draft") || ReadJsonBool(root, "prerelease"))
+                {
+                    return UpdateCheckResult.UpToDate();
+                }
+
+                string tagName = ReadJsonString(root, "tag_name");
+                string remoteVersion = NormalizeVersion(tagName);
+                if (CompareVersions(remoteVersion, currentVersion) <= 0)
+                {
+                    return UpdateCheckResult.UpToDate();
+                }
+
+                string htmlUrl = ReadJsonString(root, "html_url");
+                if (string.IsNullOrWhiteSpace(htmlUrl) || !IsTrustedGitHubUrl(htmlUrl))
+                {
+                    htmlUrl = ReleasesPageUrl;
+                }
+
+                string expectedExactExe = string.Format("ProxyLauncher-{0}-windows-x64.exe", remoteVersion);
+                string assetName = "";
+                string assetUrl = "";
+                long assetSize = 0;
+                string checksumsUrl = "";
+
+                object assetsObj;
+                if (root.TryGetValue("assets", out assetsObj))
+                {
+                    object[] assets = assetsObj as object[];
+                    if (assets != null)
+                    {
+                        for (int i = 0; i < assets.Length; i++)
+                        {
+                            Dictionary<string, object> item = assets[i] as Dictionary<string, object>;
+                            if (item == null) continue;
+                            string name = ReadJsonString(item, "name");
+                            string dl = ReadJsonString(item, "browser_download_url");
+                            long size = ReadJsonLong(item, "size");
+
+                            if (string.Equals(name, "checksums-sha256.txt", StringComparison.OrdinalIgnoreCase))
+                            {
+                                checksumsUrl = dl;
+                            }
+                            else if (string.Equals(name, expectedExactExe, StringComparison.OrdinalIgnoreCase))
+                            {
+                                assetName = name;
+                                assetUrl = dl;
+                                assetSize = size;
+                            }
+                            else if (string.IsNullOrEmpty(assetUrl)
+                                && name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)
+                                && name.IndexOf("windows", StringComparison.OrdinalIgnoreCase) >= 0)
+                            {
+                                assetName = name;
+                                assetUrl = dl;
+                                assetSize = size;
+                            }
+                        }
+                    }
+                }
+
+                if (string.IsNullOrEmpty(assetUrl) || !IsTrustedGitHubUrl(assetUrl))
+                {
+                    return UpdateCheckResult.Failed("新版本 v" + remoteVersion + " 尚未发布 Windows 安装包");
+                }
+                if (string.IsNullOrEmpty(checksumsUrl) || !IsTrustedGitHubUrl(checksumsUrl))
+                {
+                    return UpdateCheckResult.Failed("新版本 v" + remoteVersion + " 缺少 SHA-256 校验文件，已阻止自动更新");
+                }
+
+                UpdateReleaseInfo info = new UpdateReleaseInfo();
+                info.Version = remoteVersion;
+                info.TagName = string.IsNullOrWhiteSpace(tagName) ? ("v" + remoteVersion) : tagName;
+                info.HtmlUrl = htmlUrl;
+                info.AssetName = assetName;
+                info.AssetDownloadUrl = assetUrl;
+                info.AssetSize = assetSize;
+                info.ChecksumsDownloadUrl = checksumsUrl;
+                return UpdateCheckResult.Available(info);
+            }
+            catch (OperationCanceledException)
+            {
+                return UpdateCheckResult.Failed("已取消检查更新");
+            }
+            catch (Exception ex)
+            {
+                return UpdateCheckResult.Failed(ex.Message);
+            }
+        }
+
+        public static string ParseExpectedSha256(string checksumsText, string targetAssetName)
+        {
+            if (string.IsNullOrWhiteSpace(checksumsText) || string.IsNullOrWhiteSpace(targetAssetName))
+            {
+                return "";
+            }
+            string[] lines = checksumsText.Split(new char[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
+            for (int i = 0; i < lines.Length; i++)
+            {
+                string line = lines[i].Trim();
+                if (line.Length < 66) continue;
+                int splitIdx = -1;
+                for (int j = 0; j < line.Length; j++)
+                {
+                    if (char.IsWhiteSpace(line[j]))
+                    {
+                        splitIdx = j;
+                        break;
+                    }
+                }
+                if (splitIdx != 64) continue;
+                string hash = line.Substring(0, 64);
+                if (!IsHex64(hash)) continue;
+                string filePart = line.Substring(splitIdx).Trim();
+                if (filePart.StartsWith("*", StringComparison.Ordinal))
+                {
+                    filePart = filePart.Substring(1).Trim();
+                }
+                string fileName = Path.GetFileName(filePart);
+                if (string.Equals(fileName, targetAssetName, StringComparison.OrdinalIgnoreCase))
+                {
+                    return hash.ToLowerInvariant();
+                }
+            }
+            return "";
+        }
+
+        private static bool IsHex64(string s)
+        {
+            if (string.IsNullOrEmpty(s) || s.Length != 64) return false;
+            for (int i = 0; i < 64; i++)
+            {
+                char c = s[i];
+                bool ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+                if (!ok) return false;
+            }
+            return true;
+        }
+
+        public static async Task<string> DownloadAndVerifyAsync(
+            UpdateReleaseInfo release,
+            string proxyUrl,
+            bool proxyOnline,
+            Action<double, long, long> onProgress,
+            Action onVerifying,
+            CancellationToken ct)
+        {
+            if (release == null || !IsTrustedGitHubUrl(release.AssetDownloadUrl) || !IsTrustedGitHubUrl(release.ChecksumsDownloadUrl))
+            {
+                throw new InvalidOperationException("更新下载地址无效或不安全");
+            }
+
+            string checksumsText = await ExecuteWithProxyFallbackAsync(proxyUrl, proxyOnline, ct, delegate(IWebProxy proxy)
+            {
+                return FetchStringAsync(release.ChecksumsDownloadUrl, proxy, 15000, ct);
+            });
+
+            string expectedSha = ParseExpectedSha256(checksumsText, release.AssetName);
+            if (string.IsNullOrEmpty(expectedSha))
+            {
+                throw new InvalidOperationException("checksums-sha256.txt 中缺少 " + release.AssetName + " 的哈希记录");
+            }
+
+            string tempDir = Path.Combine(Path.GetTempPath(), "ProxyLauncher-update");
+            Directory.CreateDirectory(tempDir);
+            string tempFile = Path.Combine(
+                tempDir,
+                string.Format("ProxyLauncher-{0}-{1}.exe", release.Version, Guid.NewGuid().ToString("N").Substring(0, 8)));
+
+            try
+            {
+                await ExecuteWithProxyFallbackAsync(proxyUrl, proxyOnline, ct, delegate(IWebProxy proxy)
+                {
+                    return DownloadFileToPathAsync(release.AssetDownloadUrl, tempFile, release.AssetSize, proxy, onProgress, ct);
+                });
+
+                ct.ThrowIfCancellationRequested();
+                if (onVerifying != null) onVerifying();
+
+                FileInfo fi = new FileInfo(tempFile);
+                if (!fi.Exists || fi.Length < 65536)
+                {
+                    throw new InvalidOperationException("下载文件不完整");
+                }
+
+                // Verify MZ PE header and SHA-256 checksum
+                string actualSha;
+                using (FileStream fs = File.OpenRead(tempFile))
+                {
+                    int b0 = fs.ReadByte();
+                    int b1 = fs.ReadByte();
+                    if (b0 != 0x4D || b1 != 0x5A)
+                    {
+                        throw new InvalidOperationException("下载的文件不是有效的 Windows 可执行程序");
+                    }
+                    fs.Position = 0;
+                    using (SHA256 sha = SHA256.Create())
+                    {
+                        byte[] hashBytes = sha.ComputeHash(fs);
+                        StringBuilder sb = new StringBuilder(64);
+                        for (int i = 0; i < hashBytes.Length; i++)
+                        {
+                            sb.Append(hashBytes[i].ToString("x2", CultureInfo.InvariantCulture));
+                        }
+                        actualSha = sb.ToString();
+                    }
+                }
+
+                if (!string.Equals(actualSha, expectedSha, StringComparison.OrdinalIgnoreCase))
+                {
+                    throw new InvalidOperationException("安装包 SHA-256 校验失败，已中止更新");
+                }
+
+                return tempFile;
+            }
+            catch
+            {
+                try { if (File.Exists(tempFile)) File.Delete(tempFile); } catch { }
+                throw;
+            }
+        }
+
+        private static async Task<bool> DownloadFileToPathAsync(
+            string url,
+            string destinationPath,
+            long fallbackTotalBytes,
+            IWebProxy proxy,
+            Action<double, long, long> onProgress,
+            CancellationToken ct)
+        {
+            HttpWebRequest req = (HttpWebRequest)WebRequest.Create(url);
+            req.Method = "GET";
+            req.UserAgent = "ProxyLauncher/" + AppInstaller.AppVersionString;
+            req.Timeout = 20000;
+            req.ReadWriteTimeout = 30000;
+            req.AllowAutoRedirect = true;
+            req.Proxy = proxy;
+
+            using (ct.Register(delegate() { try { req.Abort(); } catch { } }))
+            {
+                try
+                {
+                    using (WebResponse resp = await req.GetResponseAsync())
+                    using (Stream respStream = resp.GetResponseStream())
+                    using (FileStream outStream = new FileStream(destinationPath, FileMode.Create, FileAccess.Write, FileShare.None, 16384, true))
+                    {
+                        long total = resp.ContentLength > 0 ? resp.ContentLength : fallbackTotalBytes;
+                        long downloaded = 0;
+                        byte[] buffer = new byte[16384];
+                        DateTime lastReport = DateTime.MinValue;
+
+                        while (true)
+                        {
+                            ct.ThrowIfCancellationRequested();
+                            int read = await respStream.ReadAsync(buffer, 0, buffer.Length, ct);
+                            if (read <= 0) break;
+                            await outStream.WriteAsync(buffer, 0, read, ct);
+                            downloaded += read;
+
+                            DateTime now = DateTime.UtcNow;
+                            if (onProgress != null && (now - lastReport).TotalMilliseconds >= 120)
+                            {
+                                lastReport = now;
+                                double pct = total > 0 ? Math.Min(1.0, (double)downloaded / total) : 0.0;
+                                onProgress(pct, downloaded, total);
+                            }
+                        }
+
+                        if (onProgress != null)
+                        {
+                            onProgress(1.0, downloaded, total > 0 ? total : downloaded);
+                        }
+                        return true;
+                    }
+                }
+                catch (WebException ex)
+                {
+                    if (ct.IsCancellationRequested)
+                    {
+                        throw new OperationCanceledException(ct);
+                    }
+                    throw new InvalidOperationException("下载失败：" + ex.Message);
+                }
+            }
+        }
+
+        private static bool CanWriteToDirectory(string dirPath)
+        {
+            if (string.IsNullOrEmpty(dirPath) || !Directory.Exists(dirPath)) return false;
+            string probe = Path.Combine(dirPath, ".pl_upd_probe_" + Guid.NewGuid().ToString("N").Substring(0, 6));
+            try
+            {
+                File.WriteAllText(probe, "1");
+                File.Delete(probe);
+                return true;
+            }
+            catch
+            {
+                try { if (File.Exists(probe)) File.Delete(probe); } catch { }
+                return false;
+            }
+        }
+
+        public static bool LaunchSelfUpdateInstaller(
+            string downloadedExePath,
+            string targetExePath,
+            int currentPid,
+            string previousVersion,
+            out string errorMessage)
+        {
+            errorMessage = "";
+            if (string.IsNullOrEmpty(downloadedExePath) || !File.Exists(downloadedExePath))
+            {
+                errorMessage = "更新临时文件不存在";
+                return false;
+            }
+            if (string.IsNullOrEmpty(targetExePath))
+            {
+                errorMessage = "无法确定当前程序路径";
+                return false;
+            }
+
+            string targetDir = Path.GetDirectoryName(targetExePath);
+            bool writable = CanWriteToDirectory(targetDir);
+            string args = string.Format(
+                CultureInfo.InvariantCulture,
+                "--apply-update {0} --wait-pid {1} --prev-version {2}",
+                ProxyURLParser.QuoteWindowsArg(targetExePath),
+                currentPid,
+                ProxyURLParser.QuoteWindowsArg(previousVersion ?? ""));
+
+            try
+            {
+                ProcessStartInfo psi = new ProcessStartInfo();
+                psi.FileName = downloadedExePath;
+                psi.Arguments = args;
+                psi.WorkingDirectory = Path.GetDirectoryName(downloadedExePath);
+                if (writable)
+                {
+                    // Inherit current token directly (so Admin stays Admin with ZERO extra UAC prompts)
+                    psi.UseShellExecute = false;
+                }
+                else
+                {
+                    psi.UseShellExecute = true;
+                    psi.Verb = "runas";
+                }
+                Process.Start(psi);
+                return true;
+            }
+            catch (System.ComponentModel.Win32Exception ex)
+            {
+                if (ex.NativeErrorCode == 1223)
+                {
+                    errorMessage = "已取消管理员授权";
+                }
+                else
+                {
+                    errorMessage = ex.Message;
+                }
+                return false;
+            }
+            catch (Exception ex)
+            {
+                errorMessage = ex.Message;
+                return false;
+            }
+        }
+
+        public static int RunApplyUpdate(string targetExePath, int waitPid, string previousVersion)
+        {
+            string currentTempExe = AppInstaller.CurrentExePath;
+            string stdTarget = ProxyURLParser.StandardizePath(targetExePath);
+            if (string.IsNullOrEmpty(currentTempExe) || string.IsNullOrEmpty(stdTarget))
+            {
+                return 1;
+            }
+            if (string.Equals(currentTempExe, stdTarget, StringComparison.OrdinalIgnoreCase))
+            {
+                return 0;
+            }
+
+            // 1. Wait for previous ProxyLauncher process to stop ProxyBridge and exit cleanly
+            if (waitPid > 0)
+            {
+                DateTime deadline = DateTime.UtcNow.AddSeconds(15);
+                while (DateTime.UtcNow < deadline)
+                {
+                    bool stillAlive = false;
+                    try
+                    {
+                        using (Process p = Process.GetProcessById(waitPid))
+                        {
+                            stillAlive = !p.HasExited;
+                        }
+                    }
+                    catch (ArgumentException)
+                    {
+                        stillAlive = false;
+                    }
+                    catch
+                    {
+                        stillAlive = true;
+                    }
+
+                    if (!stillAlive) break;
+                    Thread.Sleep(150);
+                }
+            }
+            Thread.Sleep(300);
+
+            string targetDir = Path.GetDirectoryName(stdTarget);
+            string backupPath = stdTarget + ".bak";
+            bool movedOriginalToBackup = false;
+
+            try
+            {
+                if (!string.IsNullOrEmpty(targetDir))
+                {
+                    Directory.CreateDirectory(targetDir);
+                }
+
+                // 2. Move old executable to backup with retries in case AV/OS holds the image briefly
+                if (File.Exists(stdTarget))
+                {
+                    Exception lastMoveErr = null;
+                    for (int attempt = 0; attempt < 25; attempt++)
+                    {
+                        try
+                        {
+                            if (File.Exists(backupPath)) File.Delete(backupPath);
+                            File.Move(stdTarget, backupPath);
+                            movedOriginalToBackup = true;
+                            lastMoveErr = null;
+                            break;
+                        }
+                        catch (Exception ex)
+                        {
+                            lastMoveErr = ex;
+                            Thread.Sleep(200);
+                        }
+                    }
+                    if (!movedOriginalToBackup)
+                    {
+                        throw lastMoveErr ?? new IOException("无法替换目标程序文件（可能仍被占用）");
+                    }
+                }
+
+                // 3. Copy verified new binary into place
+                File.Copy(currentTempExe, stdTarget, true);
+
+                try
+                {
+                    if (movedOriginalToBackup && File.Exists(backupPath))
+                    {
+                        File.Delete(backupPath);
+                    }
+                }
+                catch { }
+
+                // 4. Keep Start Menu shortcut & Uninstall registry DisplayVersion synced when installed
+                if (string.Equals(stdTarget, ProxyURLParser.StandardizePath(AppInstaller.InstallExePath), StringComparison.OrdinalIgnoreCase))
+                {
+                    try { AppInstaller.CreateStartMenuShortcut(stdTarget); } catch { }
+                    try { AppInstaller.RegisterUninstallEntry(stdTarget); } catch { }
+                }
+
+                // 5. Relaunch updated binary (preserving current privilege token) and clean up temp exe
+                string relaunchArgs = string.Format(
+                    CultureInfo.InvariantCulture,
+                    "--elevated-handoff --cleanup-update {0} --updated-from {1}",
+                    ProxyURLParser.QuoteWindowsArg(currentTempExe),
+                    ProxyURLParser.QuoteWindowsArg(previousVersion ?? ""));
+
+                ProcessStartInfo relaunchPsi = new ProcessStartInfo();
+                relaunchPsi.FileName = stdTarget;
+                relaunchPsi.Arguments = relaunchArgs;
+                relaunchPsi.WorkingDirectory = string.IsNullOrEmpty(targetDir) ? "" : targetDir;
+                relaunchPsi.UseShellExecute = false;
+                Process.Start(relaunchPsi);
+                return 0;
+            }
+            catch (Exception ex)
+            {
+                // Atomic rollback to backup if anything failed after moving original exe
+                if (movedOriginalToBackup && File.Exists(backupPath))
+                {
+                    try
+                    {
+                        if (File.Exists(stdTarget)) File.Delete(stdTarget);
+                        File.Move(backupPath, stdTarget);
+                    }
+                    catch { }
+                }
+
+                try
+                {
+                    MessageBox.Show(
+                        "自动更新替换程序文件失败，已恢复原版本：\n\n" + ex.Message,
+                        "ProxyLauncher 更新失败",
+                        MessageBoxButton.OK,
+                        MessageBoxImage.Warning);
+                }
+                catch { }
+
+                try
+                {
+                    if (File.Exists(stdTarget))
+                    {
+                        ProcessStartInfo fallbackPsi = new ProcessStartInfo();
+                        fallbackPsi.FileName = stdTarget;
+                        fallbackPsi.Arguments = "--elevated-handoff";
+                        fallbackPsi.WorkingDirectory = string.IsNullOrEmpty(targetDir) ? "" : targetDir;
+                        fallbackPsi.UseShellExecute = false;
+                        Process.Start(fallbackPsi);
+                    }
+                }
+                catch { }
+                return 1;
+            }
+        }
+
+        public static void ScheduleTempCleanup(string tempExePath)
+        {
+            if (string.IsNullOrWhiteSpace(tempExePath)) return;
+            string expectedRoot = ProxyURLParser.StandardizePath(Path.Combine(Path.GetTempPath(), "ProxyLauncher-update"));
+            string stdFile = ProxyURLParser.StandardizePath(tempExePath);
+            if (!stdFile.StartsWith(expectedRoot + "\\", StringComparison.OrdinalIgnoreCase))
+            {
+                return;
+            }
+
+            Task.Run(async delegate()
+            {
+                for (int i = 0; i < 12; i++)
+                {
+                    await Task.Delay(500);
+                    try
+                    {
+                        if (File.Exists(stdFile)) File.Delete(stdFile);
+                        if (!File.Exists(stdFile)) break;
+                    }
+                    catch { }
+                }
+            });
+        }
+
+        private static string ReadJsonString(Dictionary<string, object> dict, string key)
+        {
+            object v;
+            if (dict != null && dict.TryGetValue(key, out v) && v != null)
+            {
+                return v.ToString();
+            }
+            return "";
+        }
+
+        private static bool ReadJsonBool(Dictionary<string, object> dict, string key)
+        {
+            object v;
+            if (dict != null && dict.TryGetValue(key, out v) && v is bool)
+            {
+                return (bool)v;
+            }
+            return false;
+        }
+
+        private static long ReadJsonLong(Dictionary<string, object> dict, string key)
+        {
+            object v;
+            if (dict != null && dict.TryGetValue(key, out v) && v != null)
+            {
+                try { return Convert.ToInt64(v, CultureInfo.InvariantCulture); } catch { }
+            }
+            return 0;
         }
     }
 }

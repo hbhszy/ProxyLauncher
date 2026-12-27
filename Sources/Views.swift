@@ -31,6 +31,7 @@ struct PopoverRootView: View {
         .onChange(of: vm.pbState) { _ in vm.notifyPreferredSize() }
         .onChange(of: vm.activeTunAdapterName) { _ in vm.notifyPreferredSize() }
         .onChange(of: vm.isProxyBridgeBannerDismissed) { _ in vm.notifyPreferredSize() }
+        .onChange(of: vm.showUpdateBanner) { _ in vm.notifyPreferredSize() }
         .onChange(of: vm.pendingAlert?.id) { _ in vm.notifyPreferredSize() }
         .onAppear { vm.notifyPreferredSize() }
     }
@@ -50,6 +51,11 @@ private struct MinimalHomeView: View {
 
             if let alert = vm.pendingAlert {
                 PendingAlertBanner(vm: vm, alert: alert)
+                Divider()
+            }
+
+            if vm.showUpdateBanner {
+                UpdateBannerView(vm: vm)
                 Divider()
             }
 
@@ -955,6 +961,10 @@ private struct GlobalSettingsView: View {
 
                     Divider()
 
+                    SoftwareUpdateSectionView(vm: vm)
+
+                    Divider()
+
                     HStack {
                         Spacer()
                         Button(role: .destructive) {
@@ -1266,5 +1276,245 @@ private final class ContextMenuNSView: NSView {
     private func showMenu(with event: NSEvent) {
         guard let menu = menuBuilder?() else { return }
         NSMenu.popUpContextMenu(menu, with: event, for: self)
+    }
+}
+
+// MARK: - 软件更新横幅与设置区块
+
+private struct UpdateBannerView: View {
+    @ObservedObject var vm: AppViewModel
+
+    var body: some View {
+        switch vm.updateState {
+        case let .downloading(rel, progress, _, _):
+            HStack(spacing: 8) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("正在下载 v\(rel.version) (\(Int((min(max(progress, 0), 1) * 100).rounded()))%)")
+                        .font(.system(size: 11))
+                        .foregroundColor(.primary)
+                        .lineLimit(1)
+                    ProgressView(value: min(max(progress, 0), 1))
+                        .progressViewStyle(.linear)
+                        .controlSize(.small)
+                }
+                Button("取消") {
+                    vm.cancelUpdateDownload()
+                }
+                .controlSize(.mini)
+                .buttonStyle(.bordered)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .background(Color.primary.opacity(0.04))
+
+        case let .verifying(rel):
+            HStack(spacing: 6) {
+                Circle()
+                    .fill(Color.accentColor)
+                    .frame(width: 6, height: 6)
+                Text("正在校验 v\(rel.version) (SHA-256)...")
+                    .font(.system(size: 11))
+                    .foregroundColor(.primary)
+                    .lineLimit(1)
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .background(Color.primary.opacity(0.04))
+
+        case let .installing(rel):
+            HStack(spacing: 6) {
+                Circle()
+                    .fill(Color.green)
+                    .frame(width: 6, height: 6)
+                Text("正在安装 v\(rel.version) 并重启...")
+                    .font(.system(size: 11))
+                    .foregroundColor(.primary)
+                    .lineLimit(1)
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .background(Color.primary.opacity(0.04))
+
+        case let .available(rel):
+            actionBanner(version: rel.version, isError: false)
+
+        case let .error(_, prev):
+            if let rel = prev {
+                actionBanner(version: rel.version, isError: true)
+            }
+
+        case .idle, .checking, .upToDate:
+            EmptyView()
+        }
+    }
+
+    private func actionBanner(version: String, isError: Bool) -> some View {
+        HStack(spacing: 6) {
+            Circle()
+                .fill(isError ? Color.orange : Color.accentColor)
+                .frame(width: 6, height: 6)
+            Text(isError ? "v\(version) 更新失败" : "发现新版本 v\(version)")
+                .font(.system(size: 11))
+                .foregroundColor(.primary)
+                .lineLimit(1)
+                .truncationMode(.tail)
+            Spacer(minLength: 0)
+            Button(isError ? "重试" : "立即更新") {
+                vm.startDownloadAndInstallUpdate()
+            }
+            .controlSize(.mini)
+            .buttonStyle(.borderedProminent)
+            Button("说明") {
+                vm.openUpdateReleaseNotes()
+            }
+            .controlSize(.mini)
+            .buttonStyle(.borderless)
+            .help("在浏览器查看 GitHub Release 更新说明")
+            Button {
+                vm.skipAvailableUpdate()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundColor(.secondary)
+            }
+            .buttonStyle(.plain)
+            .help("跳过此版本")
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .background(isError ? Color.orange.opacity(0.08) : Color.primary.opacity(0.04))
+    }
+}
+
+private struct SoftwareUpdateSectionView: View {
+    @ObservedObject var vm: AppViewModel
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("软件更新")
+                    .font(.system(size: 12, weight: .semibold))
+                Spacer()
+                Text("v\(vm.currentVersion)")
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundColor(.secondary)
+            }
+
+            Toggle(
+                "自动检查更新",
+                isOn: Binding(
+                    get: { vm.config.autoCheckUpdates },
+                    set: { vm.setAutoCheckUpdates($0) }
+                )
+            )
+            .font(.system(size: 11.5))
+
+            statusView
+
+            if case let .downloading(_, progress, _, _) = vm.updateState {
+                ProgressView(value: min(max(progress, 0), 1))
+                    .progressViewStyle(.linear)
+                    .controlSize(.small)
+            }
+
+            actionButtons
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 8)
+                .fill(Color.primary.opacity(0.04))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 8)
+                .stroke(Color.primary.opacity(0.08), lineWidth: 1)
+        )
+    }
+
+    @ViewBuilder
+    private var statusView: some View {
+        switch vm.updateState {
+        case .idle:
+            Text("点击「检查更新」获取最新正式版本")
+                .font(.system(size: 11))
+                .foregroundColor(.secondary)
+        case .checking:
+            Text("正在检查 GitHub Releases 最新版本...")
+                .font(.system(size: 11))
+                .foregroundColor(.secondary)
+        case .upToDate:
+            Text("当前已是最新版本")
+                .font(.system(size: 11))
+                .foregroundColor(.green)
+        case let .available(rel):
+            let skipped = rel.version.caseInsensitiveCompare(vm.config.skippedUpdateVersion) == .orderedSame
+            Text("发现新版本 v\(rel.version)\(skipped ? "（已在主界面跳过）" : "")")
+                .font(.system(size: 11))
+                .foregroundColor(.accentColor)
+        case let .downloading(rel, progress, _, _):
+            Text("正在下载 v\(rel.version)（\(Int((min(max(progress, 0), 1) * 100).rounded()))%）...")
+                .font(.system(size: 11))
+                .foregroundColor(.primary)
+        case .verifying:
+            Text("正在校验安装包 SHA-256 完整性...")
+                .font(.system(size: 11))
+                .foregroundColor(.primary)
+        case .installing:
+            Text("校验通过，正在替换应用并重启...")
+                .font(.system(size: 11))
+                .foregroundColor(.green)
+        case let .error(msg, _):
+            Text(msg)
+                .font(.system(size: 11))
+                .foregroundColor(.orange)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    @ViewBuilder
+    private var actionButtons: some View {
+        switch vm.updateState {
+        case .downloading:
+            HStack(spacing: 6) {
+                Button("取消下载") {
+                    vm.cancelUpdateDownload()
+                }
+                .controlSize(.small)
+                .buttonStyle(.bordered)
+                Spacer()
+            }
+        case .checking, .verifying, .installing:
+            EmptyView()
+        default:
+            HStack(spacing: 6) {
+                if vm.updateState.release != nil {
+                    let isErr: Bool = {
+                        if case .error = vm.updateState { return true }
+                        return false
+                    }()
+                    Button(isErr ? "重试更新" : "立即更新") {
+                        vm.startDownloadAndInstallUpdate()
+                    }
+                    .controlSize(.small)
+                    .buttonStyle(.borderedProminent)
+                }
+
+                Button("检查更新") {
+                    vm.checkForUpdates(manual: true)
+                }
+                .controlSize(.small)
+                .buttonStyle(.bordered)
+
+                Button("更新说明") {
+                    vm.openUpdateReleaseNotes()
+                }
+                .controlSize(.small)
+                .buttonStyle(.borderless)
+
+                Spacer()
+            }
+        }
     }
 }

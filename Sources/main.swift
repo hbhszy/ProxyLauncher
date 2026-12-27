@@ -14,11 +14,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
     func applicationDidFinishLaunching(_ notification: Notification) {
         let startMinimized = CommandLine.arguments.contains("--minimized")
             || CommandLine.arguments.contains("--silent")
+        var updatedFromVersion: String? = nil
+        if let idx = CommandLine.arguments.firstIndex(of: "--updated-from"),
+           idx + 1 < CommandLine.arguments.count {
+            updatedFromVersion = CommandLine.arguments[idx + 1]
+        }
 
-        // 单实例保护：防止菜单栏出现重复图标（兼容旧版 Bundle ID 平滑升级）
+        // 单实例保护：防止菜单栏出现重复图标
         let knownIds = Set([
             Bundle.main.bundleIdentifier,
-            "com.proxylauncher.app",
             "com.proxylauncher.app"
         ].compactMap { $0 })
         let myPid = ProcessInfo.processInfo.processIdentifier
@@ -96,6 +100,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
         if !startMinimized {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
                 self?.showPopover()
+            }
+        }
+
+        if let prevVer = updatedFromVersion, !prevVer.isEmpty {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.65) { [weak self] in
+                self?.viewModel?.showToast(.success, "已更新至 v\(AppUpdater.currentVersion)")
             }
         }
     }

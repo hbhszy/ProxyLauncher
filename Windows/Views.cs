@@ -748,7 +748,11 @@ namespace ProxyLauncher
             else if (_vm.ActiveScreen.Kind == ActiveScreenKind.Settings)
             {
                 GlobalSettingsScreenView settingsView = _currentView as GlobalSettingsScreenView;
-                if (settingsView != null) settingsView.RefreshLaunchAtLoginUi();
+                if (settingsView != null)
+                {
+                    settingsView.RefreshLaunchAtLoginUi();
+                    settingsView.RefreshUpdateUi();
+                }
             }
         }
 
@@ -822,6 +826,17 @@ namespace ProxyLauncher
                 Border d2 = UIFactory.Divider(_palette);
                 DockPanel.SetDock(d2, Dock.Top);
                 root.Children.Add(d2);
+            }
+
+            // Software Update Banner
+            if (_vm.ShowUpdateBanner)
+            {
+                UIElement updBanner = BuildUpdateBanner();
+                DockPanel.SetDock(updBanner, Dock.Top);
+                root.Children.Add(updBanner);
+                Border dUpd = UIFactory.Divider(_palette);
+                DockPanel.SetDock(dUpd, Dock.Top);
+                root.Children.Add(dUpd);
             }
 
             // TUN Conflict Banner
@@ -1050,6 +1065,153 @@ namespace ProxyLauncher
                 }
             }
             return _vm.ProxyStatus.Label;
+        }
+
+        private UIElement BuildUpdateBanner()
+        {
+            UpdateState state = _vm.UpdateState;
+            UpdateReleaseInfo rel = state != null ? state.Release : null;
+            string verTag = rel != null ? ("v" + rel.Version) : "";
+
+            Border banner = new Border
+            {
+                Background = _palette.SubtleBg,
+                Padding = new Thickness(12, 6, 8, 6)
+            };
+
+            if (state != null && state.Kind == UpdateStateKind.Downloading)
+            {
+                DockPanel dp = new DockPanel { LastChildFill = true };
+                Border cancelBtn = UIFactory.CreateTextButton(
+                    "取消",
+                    _palette,
+                    delegate() { _vm.CancelUpdateDownload(); },
+                    10.5, false, false, true, "取消下载更新");
+                cancelBtn.Margin = new Thickness(8, 0, 0, 0);
+                cancelBtn.VerticalAlignment = VerticalAlignment.Center;
+                DockPanel.SetDock(cancelBtn, Dock.Right);
+                dp.Children.Add(cancelBtn);
+
+                StackPanel left = new StackPanel { Orientation = Orientation.Vertical, VerticalAlignment = VerticalAlignment.Center };
+                int pct = (int)Math.Round(Math.Max(0.0, Math.Min(1.0, state.Progress)) * 100.0);
+                left.Children.Add(new TextBlock
+                {
+                    Text = string.Format("正在下载 {0} ({1}%)", verTag, pct),
+                    FontFamily = UIFactory.UiFont,
+                    FontSize = 11,
+                    Foreground = _palette.PrimaryText,
+                    TextTrimming = TextTrimming.CharacterEllipsis
+                });
+
+                Border track = new Border
+                {
+                    Height = 4,
+                    CornerRadius = new CornerRadius(2),
+                    Background = _palette.BorderBrush,
+                    Margin = new Thickness(0, 4, 0, 0),
+                    HorizontalAlignment = HorizontalAlignment.Stretch
+                };
+                Grid barHost = new Grid();
+                barHost.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(Math.Max(0.01, Math.Min(1.0, state.Progress)), GridUnitType.Star) });
+                barHost.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(Math.Max(0.0, 1.0 - Math.Max(0.01, Math.Min(1.0, state.Progress))), GridUnitType.Star) });
+                Border fill = new Border
+                {
+                    CornerRadius = new CornerRadius(2),
+                    Background = _palette.Accent
+                };
+                Grid.SetColumn(fill, 0);
+                barHost.Children.Add(fill);
+                track.Child = barHost;
+                left.Children.Add(track);
+
+                dp.Children.Add(left);
+                banner.Child = dp;
+                return banner;
+            }
+
+            if (state != null && (state.Kind == UpdateStateKind.Verifying || state.Kind == UpdateStateKind.Installing))
+            {
+                StackPanel sp = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+                Ellipse dot = new Ellipse
+                {
+                    Width = 6,
+                    Height = 6,
+                    Fill = _palette.Accent,
+                    VerticalAlignment = VerticalAlignment.Center,
+                    Margin = new Thickness(0, 1, 6, 0)
+                };
+                sp.Children.Add(dot);
+                sp.Children.Add(new TextBlock
+                {
+                    Text = state.Kind == UpdateStateKind.Verifying
+                        ? string.Format("正在校验 {0} (SHA-256)...", verTag)
+                        : string.Format("正在安装 {0} 并重启...", verTag),
+                    FontFamily = UIFactory.UiFont,
+                    FontSize = 11,
+                    Foreground = _palette.PrimaryText,
+                    VerticalAlignment = VerticalAlignment.Center,
+                    TextTrimming = TextTrimming.CharacterEllipsis
+                });
+                banner.Child = sp;
+                return banner;
+            }
+
+            // Available or Error (with available release)
+            bool isErr = state != null && state.Kind == UpdateStateKind.Error;
+            if (isErr) banner.Background = _palette.WarnBannerBg;
+
+            DockPanel availDp = new DockPanel { LastChildFill = true };
+            StackPanel actions = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+
+            Border updateBtn = UIFactory.CreateTextButton(
+                isErr ? "重试" : "立即更新",
+                _palette,
+                delegate() { _vm.StartDownloadAndInstallUpdate(); },
+                10.5, true, false, false, "自动下载、校验 SHA-256 并热替换重启");
+            updateBtn.Margin = new Thickness(6, 0, 4, 0);
+            actions.Children.Add(updateBtn);
+
+            Border notesBtn = UIFactory.CreateTextButton(
+                "说明",
+                _palette,
+                delegate() { _vm.OpenUpdateReleaseNotes(); },
+                10.5, false, false, false, "在浏览器查看 GitHub Release 更新说明");
+            notesBtn.Margin = new Thickness(0, 0, 2, 0);
+            actions.Children.Add(notesBtn);
+
+            Border skipBtn = UIFactory.CreateTextButton(
+                "×",
+                _palette,
+                delegate() { _vm.SkipAvailableUpdate(); },
+                11, false, false, false, "跳过此版本");
+            actions.Children.Add(skipBtn);
+
+            DockPanel.SetDock(actions, Dock.Right);
+            availDp.Children.Add(actions);
+
+            StackPanel availLeft = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            Ellipse availDot = new Ellipse
+            {
+                Width = 6,
+                Height = 6,
+                Fill = isErr ? _palette.Orange : _palette.Accent,
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(0, 1, 6, 0)
+            };
+            availLeft.Children.Add(availDot);
+            availLeft.Children.Add(new TextBlock
+            {
+                Text = isErr ? string.Format("{0} 更新失败", verTag) : string.Format("发现新版本 {0}", verTag),
+                FontFamily = UIFactory.UiFont,
+                FontSize = 11,
+                Foreground = _palette.PrimaryText,
+                VerticalAlignment = VerticalAlignment.Center,
+                TextTrimming = TextTrimming.CharacterEllipsis
+            });
+            availDp.Children.Add(availLeft);
+
+            banner.Child = availDp;
+            return banner;
         }
 
         private UIElement BuildTunConflictBanner(string adapterName)
@@ -1817,6 +1979,11 @@ namespace ProxyLauncher
         private readonly Border _loginBox;
         private readonly Path _loginCheckGlyph;
         private readonly TextBlock _loginHintText;
+        private readonly Border _autoUpdateBox;
+        private readonly Path _autoUpdateCheckGlyph;
+        private readonly TextBlock _updateStatusText;
+        private readonly Border _updateProgressHost;
+        private readonly StackPanel _updateButtonsPanel;
         private ProxyBridgeProxyType _pbProxyType;
         private bool _pbEnableDNS;
         private bool _autoResumeAfterTun;
@@ -2161,8 +2328,116 @@ namespace ProxyLauncher
                 body.Children.Add(installCard);
             }
 
+            // Software Updates Section
+            Border updDiv = UIFactory.Divider(pal);
+            updDiv.Margin = new Thickness(0, 4, 0, 10);
+            body.Children.Add(updDiv);
+
+            Border updCard = new Border
+            {
+                CornerRadius = new CornerRadius(8),
+                Background = pal.SubtleBg,
+                BorderBrush = pal.BorderBrush,
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(10),
+                Margin = new Thickness(0, 0, 0, 10)
+            };
+            StackPanel updStack = new StackPanel { Orientation = Orientation.Vertical };
+
+            DockPanel updHeader = new DockPanel { Margin = new Thickness(0, 0, 0, 6) };
+            TextBlock verLabel = new TextBlock
+            {
+                Text = "v" + vm.CurrentVersion,
+                FontFamily = UIFactory.MonoFont,
+                FontSize = 11,
+                Foreground = pal.SecondaryText,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            DockPanel.SetDock(verLabel, Dock.Right);
+            updHeader.Children.Add(verLabel);
+            updHeader.Children.Add(new TextBlock
+            {
+                Text = "软件更新",
+                FontFamily = UIFactory.UiFont,
+                FontSize = 12,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = pal.PrimaryText,
+                VerticalAlignment = VerticalAlignment.Center
+            });
+            updStack.Children.Add(updHeader);
+
+            StackPanel autoUpdRow = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                Cursor = Cursors.Hand,
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(0, 0, 0, 6)
+            };
+            _autoUpdateBox = new Border
+            {
+                Width = 16,
+                Height = 16,
+                CornerRadius = new CornerRadius(4),
+                Margin = new Thickness(0, 0, 8, 0),
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            _autoUpdateCheckGlyph = new Path
+            {
+                Data = Geometry.Parse("M3,8 L6.5,11.5 L13,4.5"),
+                Stroke = pal.AccentForeground,
+                StrokeThickness = 2,
+                StrokeStartLineCap = PenLineCap.Round,
+                StrokeEndLineCap = PenLineCap.Round,
+                StrokeLineJoin = PenLineJoin.Round
+            };
+            _autoUpdateBox.Child = _autoUpdateCheckGlyph;
+            autoUpdRow.Children.Add(_autoUpdateBox);
+            autoUpdRow.Children.Add(new TextBlock
+            {
+                Text = "自动检查更新",
+                FontFamily = UIFactory.UiFont,
+                FontSize = 11.5,
+                Foreground = pal.PrimaryText,
+                VerticalAlignment = VerticalAlignment.Center
+            });
+            autoUpdRow.MouseLeftButtonUp += delegate(object s, MouseButtonEventArgs e)
+            {
+                e.Handled = true;
+                _vm.SetAutoCheckUpdates(!_vm.Config.AutoCheckUpdates);
+            };
+            updStack.Children.Add(autoUpdRow);
+
+            _updateStatusText = new TextBlock
+            {
+                FontFamily = UIFactory.UiFont,
+                FontSize = 11,
+                TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(0, 0, 0, 6)
+            };
+            updStack.Children.Add(_updateStatusText);
+
+            _updateProgressHost = new Border
+            {
+                Height = 4,
+                CornerRadius = new CornerRadius(2),
+                Background = pal.BorderBrush,
+                Margin = new Thickness(0, 0, 0, 8),
+                Visibility = Visibility.Collapsed
+            };
+            updStack.Children.Add(_updateProgressHost);
+
+            _updateButtonsPanel = new StackPanel
+            {
+                Orientation = Orientation.Horizontal
+            };
+            updStack.Children.Add(_updateButtonsPanel);
+
+            updCard.Child = updStack;
+            body.Children.Add(updCard);
+            RefreshUpdateUi();
+
             Border div2 = UIFactory.Divider(pal);
-            div2.Margin = new Thickness(0, 6, 0, 10);
+            div2.Margin = new Thickness(0, 2, 0, 10);
             body.Children.Add(div2);
 
             StackPanel footerRow = new StackPanel
@@ -2220,6 +2495,115 @@ namespace ProxyLauncher
                 _loginHintText.Text = "开机静默启动并驻留系统托盘";
                 _loginHintText.Foreground = _palette.SecondaryText;
             }
+        }
+
+        public void RefreshUpdateUi()
+        {
+            bool autoOn = _vm.Config.AutoCheckUpdates;
+            _autoUpdateBox.Background = autoOn ? _palette.Accent : _palette.InputBg;
+            _autoUpdateBox.BorderBrush = autoOn ? _palette.Accent : _palette.BorderBrush;
+            _autoUpdateBox.BorderThickness = new Thickness(1);
+            _autoUpdateCheckGlyph.Visibility = autoOn ? Visibility.Visible : Visibility.Collapsed;
+
+            UpdateState st = _vm.UpdateState ?? UpdateState.Idle();
+            UpdateReleaseInfo rel = st.Release;
+            _updateButtonsPanel.Children.Clear();
+            _updateProgressHost.Visibility = Visibility.Collapsed;
+            _updateProgressHost.Child = null;
+
+            switch (st.Kind)
+            {
+                case UpdateStateKind.Checking:
+                    _updateStatusText.Text = "正在检查 GitHub Releases 最新版本...";
+                    _updateStatusText.Foreground = _palette.SecondaryText;
+                    break;
+
+                case UpdateStateKind.UpToDate:
+                    _updateStatusText.Text = "当前已是最新版本";
+                    _updateStatusText.Foreground = _palette.Green;
+                    break;
+
+                case UpdateStateKind.Available:
+                    string skipHint = (rel != null && string.Equals(rel.Version, _vm.Config.SkippedUpdateVersion, StringComparison.OrdinalIgnoreCase))
+                        ? "（已在主界面跳过）"
+                        : "";
+                    _updateStatusText.Text = string.Format("发现新版本 v{0}{1}", rel != null ? rel.Version : "", skipHint);
+                    _updateStatusText.Foreground = _palette.Accent;
+                    break;
+
+                case UpdateStateKind.Downloading:
+                    int pct = (int)Math.Round(Math.Max(0.0, Math.Min(1.0, st.Progress)) * 100.0);
+                    _updateStatusText.Text = string.Format("正在下载 v{0}（{1}%）...", rel != null ? rel.Version : "", pct);
+                    _updateStatusText.Foreground = _palette.PrimaryText;
+                    _updateProgressHost.Visibility = Visibility.Visible;
+                    Grid barHost = new Grid();
+                    double clamped = Math.Max(0.01, Math.Min(1.0, st.Progress));
+                    barHost.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(clamped, GridUnitType.Star) });
+                    barHost.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(Math.Max(0.0, 1.0 - clamped), GridUnitType.Star) });
+                    Border fill = new Border { CornerRadius = new CornerRadius(2), Background = _palette.Accent };
+                    Grid.SetColumn(fill, 0);
+                    barHost.Children.Add(fill);
+                    _updateProgressHost.Child = barHost;
+                    break;
+
+                case UpdateStateKind.Verifying:
+                    _updateStatusText.Text = "正在校验安装包 SHA-256 完整性...";
+                    _updateStatusText.Foreground = _palette.PrimaryText;
+                    break;
+
+                case UpdateStateKind.Installing:
+                    _updateStatusText.Text = "校验通过，正在替换程序并重启...";
+                    _updateStatusText.Foreground = _palette.Green;
+                    break;
+
+                case UpdateStateKind.Error:
+                    _updateStatusText.Text = st.Message;
+                    _updateStatusText.Foreground = _palette.Orange;
+                    break;
+
+                default:
+                    _updateStatusText.Text = "点击「检查更新」获取最新正式版本";
+                    _updateStatusText.Foreground = _palette.SecondaryText;
+                    break;
+            }
+
+            if (st.Kind == UpdateStateKind.Downloading)
+            {
+                Border cancelBtn = UIFactory.CreateTextButton("取消下载", _palette, delegate() { _vm.CancelUpdateDownload(); }, 11, false, false, true, null);
+                _updateButtonsPanel.Children.Add(cancelBtn);
+                return;
+            }
+
+            if (st.Kind == UpdateStateKind.Checking || st.Kind == UpdateStateKind.Verifying || st.Kind == UpdateStateKind.Installing)
+            {
+                return;
+            }
+
+            if (rel != null)
+            {
+                Border updBtn = UIFactory.CreateTextButton(
+                    st.Kind == UpdateStateKind.Error ? "重试更新" : "立即更新",
+                    _palette,
+                    delegate() { _vm.StartDownloadAndInstallUpdate(); },
+                    11, true, false, false, "下载并验证 SHA-256 后自动热替换重启");
+                updBtn.Margin = new Thickness(0, 0, 6, 0);
+                _updateButtonsPanel.Children.Add(updBtn);
+            }
+
+            Border checkBtn = UIFactory.CreateTextButton(
+                "检查更新",
+                _palette,
+                delegate() { _vm.CheckForUpdatesAsync(true); },
+                11, false, false, true, null);
+            checkBtn.Margin = new Thickness(0, 0, 6, 0);
+            _updateButtonsPanel.Children.Add(checkBtn);
+
+            Border notesBtn = UIFactory.CreateTextButton(
+                "更新说明",
+                _palette,
+                delegate() { _vm.OpenUpdateReleaseNotes(); },
+                11, false, false, false, "在浏览器查看 GitHub Releases 更新日志");
+            _updateButtonsPanel.Children.Add(notesBtn);
         }
 
         private void SaveOnly()
