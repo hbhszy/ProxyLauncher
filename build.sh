@@ -4,7 +4,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "$0")" && pwd)"
 APP_NAME="ProxyLauncher"
 BUNDLE_ID="com.proxylauncher.app"
-VERSION="1.2.0"
+VERSION="1.2.1"
 
 NO_INSTALL=false
 NO_LAUNCH=false
@@ -31,7 +31,7 @@ while [[ $# -gt 0 ]]; do
       ;;
     --version)
       if [[ $# -lt 2 ]]; then
-        echo "❌ --version 需要指定版本号，例如：--version 1.2.0" >&2
+        echo "❌ --version 需要指定版本号，例如：--version 1.2.1" >&2
         exit 1
       fi
       VERSION="${2#v}"
@@ -47,7 +47,7 @@ while [[ $# -gt 0 ]]; do
   --no-launch       安装完成后不自动启动 ProxyLauncher
   --universal       编译 Apple Silicon + Intel 通用二进制（Universal Binary）
   --dmg             额外生成可拖拽安装的 .dmg 镜像
-  --version <ver>   指定应用版本号（默认: 1.2.0）
+  --version <ver>   指定应用版本号（默认: 1.2.1）
   -h, --help        显示帮助
 HELP
       exit 0
