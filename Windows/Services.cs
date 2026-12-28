@@ -636,6 +636,41 @@ namespace ProxyLauncher
             return marker + pkgName + "_";
         }
 
+        /// <summary>
+        /// Returns a version-agnostic stable key for auto-updating packaged apps whose install
+        /// directory embeds a version number (MSIX / WindowsApps packages and Squirrel/Velopack
+        /// app-* folders), or null for ordinary fixed-path executables.
+        /// </summary>
+        public static string GetVersionAgnosticAppKey(string exePath)
+        {
+            if (string.IsNullOrWhiteSpace(exePath)) return null;
+            string std = ProxyURLParser.StandardizePath(exePath);
+            string exeName = Path.GetFileName(std);
+            if (string.IsNullOrWhiteSpace(exeName)) return null;
+
+            string msixSegment = GetWindowsAppsPackageSegment(std);
+            if (!string.IsNullOrEmpty(msixSegment))
+            {
+                return "msix|" + msixSegment.ToLowerInvariant() + "|" + exeName.ToLowerInvariant();
+            }
+
+            string dir = Path.GetDirectoryName(std);
+            if (!string.IsNullOrEmpty(dir))
+            {
+                string folderName = Path.GetFileName(dir);
+                if (!string.IsNullOrEmpty(folderName) && folderName.StartsWith("app-", StringComparison.OrdinalIgnoreCase))
+                {
+                    string parent = Path.GetDirectoryName(dir);
+                    if (!string.IsNullOrEmpty(parent))
+                    {
+                        return "squirrel|" + parent.ToLowerInvariant() + "|" + exeName.ToLowerInvariant();
+                    }
+                }
+            }
+
+            return null;
+        }
+
         private static bool ShouldSkipMsixPackageName(string pkgFullName)
         {
             if (string.IsNullOrWhiteSpace(pkgFullName)) return true;

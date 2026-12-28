@@ -39,6 +39,11 @@ namespace ProxyLauncher
         private CancellationTokenSource _tunAutoResumeCts;
         private CancellationTokenSource _updateCheckCts;
         private CancellationTokenSource _updateDownloadCts;
+        private CancellationTokenSource _startupRescanCts;
+        private DateTime _lastAppScanUtc = DateTime.MinValue;
+        private bool _isScanningApps;
+        private bool _pendingForcedRescan;
+        private int _scanGeneration;
         private bool _isModalDialogOpen;
         private bool _disposed;
 
@@ -120,6 +125,7 @@ namespace ProxyLauncher
 
             RefreshAppsInternal();
             InitializeDefaultsIfNeeded();
+            ScheduleStartupMissingAppRetryIfNeeded();
 
             if (!IsProxyBridgeInstalled)
             {
@@ -344,6 +350,7 @@ namespace ProxyLauncher
             {
                 NotifyStateChanged();
             }
+            RefreshAppsAsync(false);
             Task.Run(async delegate() { await CheckProxyAsync(true); });
         }
 
@@ -362,6 +369,10 @@ namespace ProxyLauncher
             ActiveScreen = screen;
             NotifyStateChanged();
             NotifyPreferredSize();
+            if (screen != null && screen.Kind == ActiveScreenKind.AddApps)
+            {
+                RefreshAppsAsync(true);
+            }
         }
 
         public Task CheckProxyAsync()
@@ -402,17 +413,497 @@ namespace ProxyLauncher
 
         public void RefreshApps()
         {
-            RefreshAppsInternal();
+            RefreshAppsInternal(true);
             NotifyStateChanged();
             NotifyPreferredSize();
         }
 
+        public void RefreshAppsAsync(bool force)
+        {
+            RefreshAppsAsync(force, null);
+        }
+
+        public void RefreshAppsAsync(bool force, Action onCompleted)
+        {
+            if (_disposed)
+            {
+                if (onCompleted != null) onCompleted();
+                return;
+            }
+
+            if (!force)
+            {
+                double elapsedSec = (DateTime.UtcNow - _lastAppScanUtc).TotalSeconds;
+                double minIntervalSec = HasMissingVersionedManagedApp() ? 15.0 : 60.0;
+                if (elapsedSec < minIntervalSec)
+                {
+                    if (onCompleted != null) onCompleted();
+                    return;
+                }
+            }
+
+            if (_isScanningApps)
+            {
+                if (force) _pendingForcedRescan = true;
+                if (onCompleted != null) onCompleted();
+                return;
+            }
+
+            _isScanningApps = true;
+            int myGen = ++_scanGeneration;
+            List<string> customSnapshot = new List<string>(Config.CustomAppPaths);
+
+            Task.Run(delegate()
+            {
+                List<AppEntry> scanned = null;
+                HashSet<string> running = null;
+                try
+                {
+                    running = AppLauncher.SnapshotRunningPaths();
+                    HashSet<string> emptySet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    scanned = AppScanner.Scan(emptySet, customSnapshot, running, emptySet, emptySet);
+                }
+                catch { }
+
+                RunOnUI(delegate()
+                {
+                    _isScanningApps = false;
+                    bool runAgain = _pendingForcedRescan;
+                    _pendingForcedRescan = false;
+
+                    if (!_disposed && scanned != null && myGen == _scanGeneration)
+                    {
+                        bool uiChanged = ApplyScannedApps(scanned, running, true);
+                        if (uiChanged)
+                        {
+                            NotifyStateChanged();
+                            NotifyPreferredSize();
+                        }
+                    }
+
+                    if (onCompleted != null)
+                    {
+                        try { onCompleted(); } catch { }
+                    }
+
+                    if (runAgain && !_disposed)
+                    {
+                        RefreshAppsAsync(true);
+                    }
+                });
+            });
+        }
+
         private void RefreshAppsInternal()
         {
+            RefreshAppsInternal(false);
+        }
+
+        private void RefreshAppsInternal(bool allowProxyBridgeReload)
+        {
+            _scanGeneration++;
             HashSet<string> running = AppLauncher.SnapshotRunningPaths();
-            HashSet<string> pinned = new HashSet<string>(Config.PinnedPaths, StringComparer.OrdinalIgnoreCase);
-            HashSet<string> pbSelected = new HashSet<string>(Config.ProxyBridgeAppPaths, StringComparer.OrdinalIgnoreCase);
-            Apps = AppScanner.Scan(pinned, Config.CustomAppPaths, running, _proxiedPaths, pbSelected);
+            HashSet<string> emptySet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            List<AppEntry> scanned = AppScanner.Scan(emptySet, Config.CustomAppPaths, running, emptySet, emptySet);
+            ApplyScannedApps(scanned, running, allowProxyBridgeReload);
+        }
+
+        private bool ApplyScannedApps(List<AppEntry> scanned, HashSet<string> running, bool allowProxyBridgeReload)
+        {
+            HashSet<string> oldMatchedPb = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            for (int i = 0; i < Apps.Count; i++)
+            {
+                if (Apps[i].IsProxyBridgeSelected) oldMatchedPb.Add(Apps[i].Path);
+            }
+
+            bool configChanged = ReconcileConfigWithScannedApps(scanned);
+
+            HashSet<string> pinnedSet = new HashSet<string>(Config.PinnedPaths, StringComparer.OrdinalIgnoreCase);
+            HashSet<string> pbSet = new HashSet<string>(Config.ProxyBridgeAppPaths, StringComparer.OrdinalIgnoreCase);
+            HashSet<string> newMatchedPb = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            for (int i = 0; i < scanned.Count; i++)
+            {
+                AppEntry e = scanned[i];
+                e.IsPinned = pinnedSet.Contains(e.Path);
+                e.IsProxyBridgeSelected = pbSet.Contains(e.Path);
+                if (e.IsProxyBridgeSelected) newMatchedPb.Add(e.Path);
+
+                bool isRunning = AppScanner.IsPathRunning(e.Path, running);
+                if (!isRunning) _proxiedPaths.Remove(e.Path);
+                e.IsRunning = isRunning;
+                e.IsProxiedByUs = isRunning && _proxiedPaths.Contains(e.Path);
+            }
+
+            scanned.Sort(delegate(AppEntry lhs, AppEntry rhs)
+            {
+                if (lhs.IsPinned != rhs.IsPinned) return lhs.IsPinned ? -1 : 1;
+                return StringComparer.CurrentCultureIgnoreCase.Compare(lhs.Name, rhs.Name);
+            });
+
+            bool appsChanged = HasAppsSnapshotChanged(Apps, scanned);
+            Apps = scanned;
+            _lastAppScanUtc = DateTime.UtcNow;
+
+            if (configChanged)
+            {
+                SaveConfig();
+            }
+
+            if (allowProxyBridgeReload
+                && !oldMatchedPb.SetEquals(newMatchedPb)
+                && IsProxyBridgeInstalled
+                && Config.ProxyBridgeEnabled
+                && IsAdmin)
+            {
+                ScheduleProxyBridgeReload();
+            }
+
+            return configChanged || appsChanged;
+        }
+
+        /// <summary>
+        /// Automatically migrates stale versioned paths (MSIX/WindowsApps packages like ChatGPT/Claude
+        /// and Squirrel app-* folders) in config.json to the currently installed version while keeping
+        /// unmatched entries intact in case a package is temporarily mid-update.
+        /// </summary>
+        private bool ReconcileConfigWithScannedApps(List<AppEntry> scanned)
+        {
+            if (scanned == null || scanned.Count == 0) return false;
+
+            HashSet<string> scannedPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            Dictionary<string, AppEntry> versionKeyToEntry = new Dictionary<string, AppEntry>(StringComparer.OrdinalIgnoreCase);
+            for (int i = 0; i < scanned.Count; i++)
+            {
+                AppEntry e = scanned[i];
+                if (e == null || string.IsNullOrEmpty(e.Path)) continue;
+                scannedPaths.Add(e.Path);
+                string vKey = AppScanner.GetVersionAgnosticAppKey(e.Path);
+                if (!string.IsNullOrEmpty(vKey) && !versionKeyToEntry.ContainsKey(vKey))
+                {
+                    versionKeyToEntry[vKey] = e;
+                }
+            }
+
+            if (versionKeyToEntry.Count == 0) return false;
+
+            Func<string, AppEntry> findReplacement = delegate(string raw)
+            {
+                if (string.IsNullOrWhiteSpace(raw)) return null;
+                string std = ProxyURLParser.StandardizePath(raw);
+                if (scannedPaths.Contains(std)) return null;
+                string vKey = AppScanner.GetVersionAgnosticAppKey(std);
+                if (string.IsNullOrEmpty(vKey)) return null;
+                AppEntry replacement;
+                if (versionKeyToEntry.TryGetValue(vKey, out replacement))
+                {
+                    return replacement;
+                }
+                return null;
+            };
+
+            Func<string, string> resolvePath = delegate(string raw)
+            {
+                if (string.IsNullOrWhiteSpace(raw)) return raw;
+                string std = ProxyURLParser.StandardizePath(raw);
+                AppEntry replacement = findReplacement(std);
+                return replacement != null ? replacement.Path : std;
+            };
+
+            bool changed = false;
+
+            // Snapshot original launch timestamps before migrating UsageHistory so PerAppConfigs
+            // can prefer the most recently used version if multiple stale versions exist.
+            Dictionary<string, double> origLastUsed = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
+            foreach (KeyValuePair<string, AppUsageRecord> kv in Config.UsageHistory)
+            {
+                if (kv.Value != null) origLastUsed[kv.Key] = kv.Value.LastLaunchedAt;
+            }
+
+            if (MigratePathList(Config.ManagedAppPaths, resolvePath)) changed = true;
+            if (MigratePathList(Config.ProxyBridgeAppPaths, resolvePath)) changed = true;
+            if (MigratePathList(Config.PinnedPaths, resolvePath)) changed = true;
+
+            // For CustomAppPaths, drop stale entries that are now automatically discovered via MSIX/scanner
+            if (Config.CustomAppPaths.Count > 0)
+            {
+                bool customChanged = false;
+                List<string> updatedCustom = new List<string>(Config.CustomAppPaths.Count);
+                HashSet<string> seenCustom = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                for (int i = 0; i < Config.CustomAppPaths.Count; i++)
+                {
+                    string orig = Config.CustomAppPaths[i];
+                    AppEntry replacement = findReplacement(orig);
+                    if (replacement != null)
+                    {
+                        customChanged = true;
+                        if (replacement.IsCustomAdded && seenCustom.Add(replacement.Path))
+                        {
+                            updatedCustom.Add(replacement.Path);
+                        }
+                    }
+                    else
+                    {
+                        string std = ProxyURLParser.StandardizePath(orig);
+                        if (!string.Equals(orig, std, StringComparison.OrdinalIgnoreCase)) customChanged = true;
+                        if (!string.IsNullOrEmpty(std) && seenCustom.Add(std))
+                        {
+                            updatedCustom.Add(std);
+                        }
+                        else
+                        {
+                            customChanged = true;
+                        }
+                    }
+                }
+                if (customChanged)
+                {
+                    Config.CustomAppPaths.Clear();
+                    Config.CustomAppPaths.AddRange(updatedCustom);
+                    changed = true;
+                }
+            }
+
+            // Migrate PerAppConfigs
+            if (Config.PerAppConfigs.Count > 0)
+            {
+                bool perAppChanged = false;
+                Dictionary<string, PerAppConfig> nextPerApp = new Dictionary<string, PerAppConfig>(StringComparer.OrdinalIgnoreCase);
+                Dictionary<string, double> winnerTime = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
+
+                foreach (KeyValuePair<string, PerAppConfig> kv in Config.PerAppConfigs)
+                {
+                    string targetPath = resolvePath(kv.Key);
+                    bool isExactTarget = string.Equals(kv.Key, targetPath, StringComparison.OrdinalIgnoreCase);
+                    if (!isExactTarget) perAppChanged = true;
+
+                    double ts = 0;
+                    origLastUsed.TryGetValue(kv.Key, out ts);
+                    if (isExactTarget) ts = double.MaxValue;
+
+                    double prevTs;
+                    if (!nextPerApp.ContainsKey(targetPath) || (winnerTime.TryGetValue(targetPath, out prevTs) && ts > prevTs))
+                    {
+                        nextPerApp[targetPath] = kv.Value;
+                        winnerTime[targetPath] = ts;
+                    }
+                }
+
+                if (perAppChanged)
+                {
+                    Config.PerAppConfigs = nextPerApp;
+                    changed = true;
+                }
+            }
+
+            // Migrate & merge UsageHistory
+            if (Config.UsageHistory.Count > 0)
+            {
+                bool usageChanged = false;
+                Dictionary<string, AppUsageRecord> nextUsage = new Dictionary<string, AppUsageRecord>(StringComparer.OrdinalIgnoreCase);
+                foreach (KeyValuePair<string, AppUsageRecord> kv in Config.UsageHistory)
+                {
+                    if (kv.Value == null) continue;
+                    string targetPath = resolvePath(kv.Key);
+                    if (!string.Equals(kv.Key, targetPath, StringComparison.OrdinalIgnoreCase))
+                    {
+                        usageChanged = true;
+                    }
+
+                    AppUsageRecord existing;
+                    if (nextUsage.TryGetValue(targetPath, out existing))
+                    {
+                        existing.LaunchCount += kv.Value.LaunchCount;
+                        if (kv.Value.LastLaunchedAt > existing.LastLaunchedAt)
+                        {
+                            existing.LastLaunchedAt = kv.Value.LastLaunchedAt;
+                        }
+                        usageChanged = true;
+                    }
+                    else
+                    {
+                        AppUsageRecord copy = new AppUsageRecord();
+                        copy.LaunchCount = kv.Value.LaunchCount;
+                        copy.LastLaunchedAt = kv.Value.LastLaunchedAt;
+                        nextUsage[targetPath] = copy;
+                    }
+                }
+
+                if (usageChanged)
+                {
+                    Config.UsageHistory = nextUsage;
+                    changed = true;
+                }
+            }
+
+            // Migrate in-memory _proxiedPaths and active AppDetail screen if applicable
+            if (_proxiedPaths.Count > 0)
+            {
+                List<string> snapshot = new List<string>(_proxiedPaths);
+                for (int i = 0; i < snapshot.Count; i++)
+                {
+                    string next = resolvePath(snapshot[i]);
+                    if (!string.Equals(snapshot[i], next, StringComparison.OrdinalIgnoreCase))
+                    {
+                        _proxiedPaths.Remove(snapshot[i]);
+                        _proxiedPaths.Add(next);
+                    }
+                }
+            }
+
+            if (ActiveScreen != null && ActiveScreen.Kind == ActiveScreenKind.AppDetail && !string.IsNullOrEmpty(ActiveScreen.AppPath))
+            {
+                string nextDetail = resolvePath(ActiveScreen.AppPath);
+                if (!string.Equals(ActiveScreen.AppPath, nextDetail, StringComparison.OrdinalIgnoreCase))
+                {
+                    ActiveScreen = ActiveScreen.AppDetail(nextDetail);
+                }
+            }
+
+            return changed;
+        }
+
+        private static bool MigratePathList(List<string> list, Func<string, string> resolver)
+        {
+            if (list == null || list.Count == 0) return false;
+            bool changed = false;
+            List<string> updated = new List<string>(list.Count);
+            HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            for (int i = 0; i < list.Count; i++)
+            {
+                string orig = list[i];
+                string next = resolver(orig);
+                if (!string.Equals(orig, next, StringComparison.OrdinalIgnoreCase))
+                {
+                    changed = true;
+                }
+                if (!string.IsNullOrEmpty(next))
+                {
+                    if (seen.Add(next))
+                    {
+                        updated.Add(next);
+                    }
+                    else
+                    {
+                        changed = true;
+                    }
+                }
+                else
+                {
+                    changed = true;
+                }
+            }
+            if (changed)
+            {
+                list.Clear();
+                list.AddRange(updated);
+            }
+            return changed;
+        }
+
+        private static bool HasAppsSnapshotChanged(List<AppEntry> oldList, List<AppEntry> newList)
+        {
+            if (oldList == null && newList == null) return false;
+            if (oldList == null || newList == null || oldList.Count != newList.Count) return true;
+            for (int i = 0; i < oldList.Count; i++)
+            {
+                AppEntry a = oldList[i];
+                AppEntry b = newList[i];
+                if (!string.Equals(a.Path, b.Path, StringComparison.OrdinalIgnoreCase)) return true;
+                if (!string.Equals(a.Name, b.Name, StringComparison.Ordinal)) return true;
+                if (a.IsPinned != b.IsPinned
+                    || a.IsRunning != b.IsRunning
+                    || a.IsProxiedByUs != b.IsProxiedByUs
+                    || a.IsProxyBridgeSelected != b.IsProxyBridgeSelected)
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private bool HasMissingManagedOrProxyBridgeApp()
+        {
+            HashSet<string> scannedPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            for (int i = 0; i < Apps.Count; i++) scannedPaths.Add(Apps[i].Path);
+
+            HashSet<string> managed = GetManagedSet();
+            foreach (string path in managed)
+            {
+                if (!string.IsNullOrWhiteSpace(path) && !scannedPaths.Contains(path))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private bool HasMissingVersionedManagedApp()
+        {
+            HashSet<string> scannedPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            for (int i = 0; i < Apps.Count; i++) scannedPaths.Add(Apps[i].Path);
+
+            HashSet<string> managed = GetManagedSet();
+            foreach (string path in managed)
+            {
+                if (!string.IsNullOrWhiteSpace(path)
+                    && !scannedPaths.Contains(path)
+                    && !string.IsNullOrEmpty(AppScanner.GetVersionAgnosticAppKey(path)))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private void ScheduleStartupMissingAppRetryIfNeeded()
+        {
+            if (_disposed || !HasMissingManagedOrProxyBridgeApp()) return;
+            try
+            {
+                CancellationTokenSource cts = new CancellationTokenSource();
+                CancellationTokenSource prev = Interlocked.Exchange(ref _startupRescanCts, cts);
+                if (prev != null)
+                {
+                    try { prev.Cancel(); } catch { }
+                }
+                CancellationToken token = cts.Token;
+                Task.Run(async delegate()
+                {
+                    // Covers Windows Store / MSIX deferred logon servicing (often completes 15-45s after logon)
+                    int[] delaysMs = new int[] { 15000, 30000 };
+                    for (int i = 0; i < delaysMs.Length; i++)
+                    {
+                        try
+                        {
+                            await Task.Delay(delaysMs[i], token);
+                        }
+                        catch (TaskCanceledException)
+                        {
+                            return;
+                        }
+                        if (token.IsCancellationRequested || _disposed) return;
+
+                        TaskCompletionSource<bool> stillMissingTcs = new TaskCompletionSource<bool>();
+                        RunOnUI(delegate()
+                        {
+                            if (_disposed || token.IsCancellationRequested || !HasMissingManagedOrProxyBridgeApp())
+                            {
+                                stillMissingTcs.TrySetResult(false);
+                                return;
+                            }
+                            RefreshAppsAsync(true, delegate()
+                            {
+                                stillMissingTcs.TrySetResult(!_disposed && HasMissingManagedOrProxyBridgeApp());
+                            });
+                        });
+
+                        bool stillMissing = await stillMissingTcs.Task;
+                        if (!stillMissing) return;
+                    }
+                });
+            }
+            catch { }
         }
 
         private void SyncRunningStatesAsync()
@@ -484,15 +975,7 @@ namespace ProxyLauncher
             {
                 AppEntry e = Apps[i];
                 if (managed.Contains(e.Path)) continue;
-                if (q.Length > 0)
-                {
-                    bool hit = e.Name.IndexOf(q, StringComparison.OrdinalIgnoreCase) >= 0
-                        || e.ExecutableName.IndexOf(q, StringComparison.OrdinalIgnoreCase) >= 0
-                        || e.Path.IndexOf(q, StringComparison.OrdinalIgnoreCase) >= 0
-                        || (!string.IsNullOrEmpty(e.PackageName) && e.PackageName.IndexOf(q, StringComparison.OrdinalIgnoreCase) >= 0)
-                        || (!string.IsNullOrEmpty(e.Aumid) && e.Aumid.IndexOf(q, StringComparison.OrdinalIgnoreCase) >= 0);
-                    if (!hit) continue;
-                }
+                if (q.Length > 0 && !MatchesQuery(e, q)) continue;
                 list.Add(e);
             }
             list.Sort(delegate(AppEntry a, AppEntry b)
@@ -500,6 +983,35 @@ namespace ProxyLauncher
                 return StringComparer.CurrentCultureIgnoreCase.Compare(a.Name, b.Name);
             });
             return list;
+        }
+
+        public List<AppEntry> FindMatchingManagedApps(string query)
+        {
+            string q = (query ?? "").Trim();
+            List<AppEntry> list = new List<AppEntry>();
+            if (q.Length == 0) return list;
+
+            HashSet<string> managed = GetManagedSet();
+            for (int i = 0; i < Apps.Count; i++)
+            {
+                AppEntry e = Apps[i];
+                if (!managed.Contains(e.Path)) continue;
+                if (MatchesQuery(e, q)) list.Add(e);
+            }
+            list.Sort(delegate(AppEntry a, AppEntry b)
+            {
+                return StringComparer.CurrentCultureIgnoreCase.Compare(a.Name, b.Name);
+            });
+            return list;
+        }
+
+        private static bool MatchesQuery(AppEntry e, string q)
+        {
+            return e.Name.IndexOf(q, StringComparison.OrdinalIgnoreCase) >= 0
+                || e.ExecutableName.IndexOf(q, StringComparison.OrdinalIgnoreCase) >= 0
+                || e.Path.IndexOf(q, StringComparison.OrdinalIgnoreCase) >= 0
+                || (!string.IsNullOrEmpty(e.PackageName) && e.PackageName.IndexOf(q, StringComparison.OrdinalIgnoreCase) >= 0)
+                || (!string.IsNullOrEmpty(e.Aumid) && e.Aumid.IndexOf(q, StringComparison.OrdinalIgnoreCase) >= 0);
         }
 
         public AppEntry FindAppByPath(string path)
@@ -1783,6 +2295,10 @@ namespace ProxyLauncher
             if (_toastCts != null)
             {
                 try { _toastCts.Cancel(); } catch { }
+            }
+            if (_startupRescanCts != null)
+            {
+                try { _startupRescanCts.Cancel(); } catch { }
             }
             _pbController.Dispose();
         }

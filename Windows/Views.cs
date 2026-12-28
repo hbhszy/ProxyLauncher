@@ -1740,6 +1740,7 @@ namespace ProxyLauncher
         private readonly TextBox _searchBox;
         private readonly Border _clearBtn;
         private readonly Border _listHost;
+        private string _lastRenderedSignature;
 
         public AddAppsScreenView(AppViewModel vm, ThemePalette pal)
         {
@@ -1770,9 +1771,26 @@ namespace ProxyLauncher
             Grid.SetColumn(title, 1);
             header.Children.Add(title);
 
+            StackPanel rightActions = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            Border refreshBtn = UIFactory.CreateClickableButton(
+                UIFactory.RefreshGlyph(12, pal.PrimaryText),
+                pal,
+                delegate() { _vm.RefreshAppsAsync(true); },
+                "重新扫描本机应用",
+                false, false, false,
+                new Thickness(5), 6);
+            refreshBtn.Margin = new Thickness(0, 0, 4, 0);
+            rightActions.Children.Add(refreshBtn);
+
             Border browse = UIFactory.CreateTextButton("浏览...", pal, delegate() { _vm.PickCustomApp(); }, 12, false, false, false, "从任意文件夹选择 .exe 或 .lnk");
-            Grid.SetColumn(browse, 2);
-            header.Children.Add(browse);
+            rightActions.Children.Add(browse);
+
+            Grid.SetColumn(rightActions, 2);
+            header.Children.Add(rightActions);
 
             DockPanel.SetDock(header, Dock.Top);
             Children.Add(header);
@@ -1858,12 +1876,32 @@ namespace ProxyLauncher
 
         public void RefreshCandidates()
         {
-            List<AppEntry> candidates = _vm.GetAllUnmanagedApps(_searchBox.Text);
+            string q = _searchBox.Text ?? "";
+            List<AppEntry> candidates = _vm.GetAllUnmanagedApps(q);
             if (candidates.Count == 0)
             {
+                string emptyText = "未找到可添加的应用，可点右上角「浏览...」手动选择 .exe";
+                List<AppEntry> managedHits = _vm.FindMatchingManagedApps(q);
+                if (managedHits.Count > 0)
+                {
+                    List<string> names = new List<string>();
+                    int limit = Math.Min(managedHits.Count, 3);
+                    for (int i = 0; i < limit; i++)
+                    {
+                        names.Add("「" + managedHits[i].Name + "」");
+                    }
+                    string joined = string.Join("、", names.ToArray());
+                    if (managedHits.Count > limit) joined += " 等";
+                    emptyText = joined + " 已在主页列表中，无需重复添加";
+                }
+
+                string emptySig = "EMPTY:" + emptyText;
+                if (string.Equals(_lastRenderedSignature, emptySig, StringComparison.Ordinal)) return;
+                _lastRenderedSignature = emptySig;
+
                 _listHost.Child = new TextBlock
                 {
-                    Text = "未找到可添加的应用，可点右上角「浏览...」手动选择 .exe",
+                    Text = emptyText,
                     FontFamily = UIFactory.UiFont,
                     FontSize = 12,
                     Foreground = _palette.SecondaryText,
@@ -1875,6 +1913,18 @@ namespace ProxyLauncher
                 };
                 return;
             }
+
+            System.Text.StringBuilder sig = new System.Text.StringBuilder(candidates.Count * 48);
+            for (int i = 0; i < candidates.Count; i++)
+            {
+                sig.Append(candidates[i].Path);
+                sig.Append('|');
+                sig.Append(candidates[i].Name);
+                sig.Append('\n');
+            }
+            string sigText = sig.ToString();
+            if (string.Equals(_lastRenderedSignature, sigText, StringComparison.Ordinal)) return;
+            _lastRenderedSignature = sigText;
 
             UniformGrid grid = new UniformGrid
             {
