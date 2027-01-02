@@ -245,6 +245,39 @@ final class ProxyBridgeController {
         findExecutablePath(customDir: "") != nil
     }
 
+    static func installedAppBundlePath(customDir: String = "") -> String? {
+        guard let execPath = findExecutablePath(customDir: customDir) else { return nil }
+        var url = URL(fileURLWithPath: execPath).standardizedFileURL
+        for _ in 0..<5 {
+            if url.pathExtension.lowercased() == "app" {
+                return url.path
+            }
+            let parent = url.deletingLastPathComponent()
+            if parent.path == url.path { break }
+            url = parent
+        }
+        return nil
+    }
+
+    /// 读取本机 ProxyBridge.app 版本号（直接从磁盘解析 Info.plist，避免 Bundle 缓存导致原地升级后读到旧版本）
+    static func installedVersion(customDir: String = "") -> String? {
+        guard let appPath = installedAppBundlePath(customDir: customDir) else { return nil }
+        let plistURL = URL(fileURLWithPath: appPath).appendingPathComponent("Contents/Info.plist")
+        guard let data = try? Data(contentsOf: plistURL),
+              let dict = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any] else {
+            return nil
+        }
+        if let shortVer = dict["CFBundleShortVersionString"] as? String,
+           let parsed = AppUpdater.parseValidVersion(shortVer) {
+            return parsed
+        }
+        if let buildVer = dict["CFBundleVersion"] as? String,
+           let parsed = AppUpdater.parseValidVersion(buildVer) {
+            return parsed
+        }
+        return nil
+    }
+
     /// 为指定应用自动推导精准的 ProxyBridge 匹配模式（兼容旧签名重载）
     static func autoProcessPatterns(for entry: AppEntry, extra: String = "") -> String {
         autoProcessPatterns(for: entry, perApp: PerAppConfig(pbExtraPatterns: extra))

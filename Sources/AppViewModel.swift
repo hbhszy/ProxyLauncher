@@ -39,12 +39,15 @@ final class AppViewModel: ObservableObject {
     @Published var pbState: ProxyBridgeEngineState = .notInstalled
     @Published var pbLogs: [ProxyBridgeLogLine] = []
     @Published var isProxyBridgeBannerDismissed: Bool = false
+    @Published var isProxyBridgeOutdatedBannerDismissed: Bool = false
+    @Published var proxyBridgeVersion: String? = nil
     // Clash / 代理 TUN 冲突监控状态
     @Published var activeTunAdapterName: String? = nil
     private(set) var pausedByTunConflict: Bool = false
 
     // 自动更新状态
     @Published var updateState: UpdateState = .idle
+    @Published var proxyBridgeUpdateState: ProxyBridgeUpdateState = .idle
 
     /// 供 AppDelegate 订阅，用于更新菜单栏状态图标
     var onProxyStatusChanged: ((ProxyStatus) -> Void)?
@@ -72,8 +75,11 @@ final class AppViewModel: ObservableObject {
     private var companionScanInFlight: Bool = false
     private var initialUpdateDelayTask: Task<Void, Never>?
     private var updateCheckTask: Task<Void, Never>?
+    private var pbUpdateCheckTask: Task<Void, Never>?
     private var updateDownloadTask: Task<Void, Never>?
     private var updatePollTimer: Timer?
+
+    private static let proxyBridgeUpdateIntervalSeconds: TimeInterval = 259_200 // 3 days
 
     var currentVersion: String {
         AppUpdater.currentVersion
@@ -85,6 +91,14 @@ final class AppViewModel: ObservableObject {
 
     var showProxyBridgeInstallBanner: Bool {
         !isProxyBridgeInstalled && !isProxyBridgeBannerDismissed
+    }
+
+    var isProxyBridgeVersionTooOld: Bool {
+        isProxyBridgeInstalled && ProxyBridgeUpdater.isVersionTooOld(proxyBridgeVersion)
+    }
+
+    var showProxyBridgeOutdatedBanner: Bool {
+        isProxyBridgeVersionTooOld && !isProxyBridgeOutdatedBannerDismissed
     }
 
     var showUpdateBanner: Bool {
@@ -112,6 +126,7 @@ final class AppViewModel: ObservableObject {
             let updateExtra: CGFloat = showUpdateBanner ? 42 : 0
             let tunExtra: CGFloat = activeTunAdapterName != nil ? 38 : 0
             let pbInstallExtra: CGFloat = showProxyBridgeInstallBanner ? 38 : 0
+            let pbOutdatedExtra: CGFloat = showProxyBridgeOutdatedBanner ? 38 : 0
             let approvalExtra: CGFloat = {
                 if case .waitingApproval = pbState, isProxyBridgeInstalled && config.proxyBridgeEnabled { return 40 }
                 return 0
@@ -122,13 +137,13 @@ final class AppViewModel: ObservableObject {
             }()
             let alertExtra: CGFloat = pendingAlert != nil ? 62 : 0
             let gridHeight: CGFloat = CGFloat(visibleRows) * 82 + 20
-            return NSSize(width: 320, height: headerHeight + updateExtra + tunExtra + pbInstallExtra + approvalExtra + errorExtra + alertExtra + gridHeight)
+            return NSSize(width: 320, height: headerHeight + updateExtra + tunExtra + pbInstallExtra + pbOutdatedExtra + approvalExtra + errorExtra + alertExtra + gridHeight)
         case .addApps:
             return NSSize(width: 348, height: 420)
         case .logs:
             return NSSize(width: 320, height: 380)
         case .settings:
-            return NSSize(width: 316, height: isProxyBridgeInstalled ? 452 : 470)
+            return NSSize(width: 316, height: isProxyBridgeInstalled ? 515 : 470)
         case let .appDetail(appPath):
             var detailHeight: CGFloat = isProxyBridgeInstalled ? 356 : 230
             if isProxyBridgeInstalled {
@@ -192,6 +207,7 @@ final class AppViewModel: ObservableObject {
         }
 
         self.config = loaded
+        self.proxyBridgeVersion = ProxyBridgeController.installedVersion(customDir: loaded.proxyBridgeCustomDir)
         self.pbState = ProxyBridgeController.isInstalled(customDir: loaded.proxyBridgeCustomDir) ? .stopped : .notInstalled
         LaunchAtLoginManager.syncPathIfInstalled()
         self.launchAtLogin = LaunchAtLoginManager.isEnabled
@@ -242,6 +258,7 @@ final class AppViewModel: ObservableObject {
         updatePollTimer?.invalidate()
         initialUpdateDelayTask?.cancel()
         updateCheckTask?.cancel()
+        pbUpdateCheckTask?.cancel()
         updateDownloadTask?.cancel()
         let nc = NSWorkspace.shared.notificationCenter
         for obs in observers {
@@ -270,6 +287,8 @@ final class AppViewModel: ObservableObject {
         initialUpdateDelayTask = nil
         updateCheckTask?.cancel()
         updateCheckTask = nil
+        pbUpdateCheckTask?.cancel()
+        pbUpdateCheckTask = nil
         updateDownloadTask?.cancel()
         updateDownloadTask = nil
         pbReloadTask?.cancel()
@@ -910,14 +929,41 @@ final class AppViewModel: ObservableObject {
         }
     }
 
-    func openProxyBridgeDownloadPage() {
-        if let url = URL(string: "https://github.com/InterceptSuite/ProxyBridge/releases") {
+    func openProxyBridgeDownloadPage(urlString: String? = nil) {
+        let candidate = urlString ?? proxyBridgeUpdateState.release?.htmlURL
+        let sanitized = ProxyBridgeUpdater.sanitizeReleaseURL(candidate)
+        if let url = URL(string: sanitized) {
             NSWorkspace.shared.open(url)
         }
     }
 
+    func dismissProxyBridgeOutdatedBanner() {
+        isProxyBridgeOutdatedBannerDismissed = true
+        notifyPreferredSize()
+    }
+
     func recheckProxyBridgeInstallation() {
+        proxyBridgeVersion = ProxyBridgeController.installedVersion(customDir: config.proxyBridgeCustomDir)
         if isProxyBridgeInstalled {
+            if !isProxyBridgeVersionTooOld {
+                isProxyBridgeOutdatedBannerDismissed = false
+            }
+
+            if let cachedRel = proxyBridgeUpdateState.release {
+                switch ProxyBridgeUpdater.evaluateRelease(installedVersion: proxyBridgeVersion, remote: cachedRel) {
+                case .upToDate:
+                    proxyBridgeUpdateState = .upToDate
+                case let .available(rel):
+                    proxyBridgeUpdateState = .available(rel)
+                case let .majorVersionNotice(rel):
+                    proxyBridgeUpdateState = .majorVersionNotice(rel)
+                case let .osUnsupported(latest, minOS):
+                    proxyBridgeUpdateState = .osUnsupported(latestVersion: latest, minOSLabel: minOS)
+                case .failed:
+                    break
+                }
+            }
+
             pbState = .stopped
             notifyPreferredSize()
             if config.proxyBridgeEnabled {
@@ -925,8 +971,19 @@ final class AppViewModel: ObservableObject {
                     await applyProxyBridgeNow()
                 }
             }
-            showToast(.success, "已检测到 ProxyBridge")
+
+            let verSuffix = proxyBridgeVersion.map { " v\($0)" } ?? ""
+            if isProxyBridgeVersionTooOld {
+                showToast(.warning, "已检测到 ProxyBridge\(verSuffix)（版本过旧，建议升级至 v\(ProxyBridgeUpdater.minSupportedVersion)+）")
+            } else if case .upToDate = proxyBridgeUpdateState {
+                showToast(.success, "已检测到 ProxyBridge\(verSuffix)（已是最新）")
+            } else {
+                showToast(.success, "已检测到 ProxyBridge\(verSuffix)")
+            }
         } else {
+            proxyBridgeVersion = nil
+            isProxyBridgeOutdatedBannerDismissed = false
+            proxyBridgeUpdateState = .idle
             pbState = .notInstalled
             notifyPreferredSize()
             showToast(.warning, "仍未检测到 ProxyBridge.app，可点击「指定路径」手动选择")
@@ -1093,6 +1150,7 @@ final class AppViewModel: ObservableObject {
             guard !Task.isCancelled, let self else { return }
             if self.config.autoCheckUpdates {
                 self.checkForUpdates(manual: false)
+                self.maybeRunScheduledProxyBridgeUpdateCheck()
             }
         }
 
@@ -1105,10 +1163,19 @@ final class AppViewModel: ObservableObject {
     }
 
     private func maybeRunScheduledUpdateCheck() {
-        guard config.autoCheckUpdates, !updateState.isBusy else { return }
+        guard config.autoCheckUpdates else { return }
         let now = Date().timeIntervalSince1970
-        if now - config.lastUpdateCheckAt >= 86400 {
+        if !updateState.isBusy && now - config.lastUpdateCheckAt >= 86400 {
             checkForUpdates(manual: false)
+        }
+        maybeRunScheduledProxyBridgeUpdateCheck()
+    }
+
+    private func maybeRunScheduledProxyBridgeUpdateCheck() {
+        guard config.autoCheckUpdates, isProxyBridgeInstalled, !proxyBridgeUpdateState.isBusy else { return }
+        let now = Date().timeIntervalSince1970
+        if now - config.lastProxyBridgeUpdateCheckAt >= Self.proxyBridgeUpdateIntervalSeconds {
+            checkProxyBridgeUpdate(manual: false)
         }
     }
 
@@ -1136,6 +1203,9 @@ final class AppViewModel: ObservableObject {
     }
 
     func checkForUpdates(manual: Bool) {
+        if manual && isProxyBridgeInstalled {
+            checkProxyBridgeUpdate(manual: true)
+        }
         guard !updateState.isBusy else { return }
         let prevRelease = updateState.release
         if manual {
@@ -1187,6 +1257,57 @@ final class AppViewModel: ObservableObject {
                 if manual {
                     self.showToast(.success, "当前已是最新版本 v\(self.currentVersion)")
                 }
+            }
+        }
+    }
+
+    func checkProxyBridgeUpdate(manual: Bool) {
+        guard isProxyBridgeInstalled, !proxyBridgeUpdateState.isBusy else { return }
+        let prevRelease = proxyBridgeUpdateState.release
+
+        if manual {
+            proxyBridgeVersion = ProxyBridgeController.installedVersion(customDir: config.proxyBridgeCustomDir)
+            proxyBridgeUpdateState = .checking(previousRelease: prevRelease)
+        }
+
+        let installedVer = proxyBridgeVersion
+        let proxyURL = config.proxyURL
+        let proxyOnline = proxyStatus.isOnline
+
+        pbUpdateCheckTask?.cancel()
+        pbUpdateCheckTask = Task { [weak self] in
+            let result = await ProxyBridgeUpdater.checkForUpdates(
+                installedVersion: installedVer,
+                proxyURL: proxyURL,
+                proxyOnline: proxyOnline
+            )
+            guard !Task.isCancelled, let self, self.isProxyBridgeInstalled else { return }
+
+            switch result {
+            case let .failed(msg):
+                if manual {
+                    self.proxyBridgeUpdateState = .error(message: msg, previousRelease: prevRelease)
+                }
+
+            case .upToDate:
+                self.config.lastProxyBridgeUpdateCheckAt = Date().timeIntervalSince1970
+                self.saveConfig()
+                self.proxyBridgeUpdateState = .upToDate
+
+            case let .available(rel):
+                self.config.lastProxyBridgeUpdateCheckAt = Date().timeIntervalSince1970
+                self.saveConfig()
+                self.proxyBridgeUpdateState = .available(rel)
+
+            case let .majorVersionNotice(rel):
+                self.config.lastProxyBridgeUpdateCheckAt = Date().timeIntervalSince1970
+                self.saveConfig()
+                self.proxyBridgeUpdateState = .majorVersionNotice(rel)
+
+            case let .osUnsupported(latest, minOS):
+                self.config.lastProxyBridgeUpdateCheckAt = Date().timeIntervalSince1970
+                self.saveConfig()
+                self.proxyBridgeUpdateState = .osUnsupported(latestVersion: latest, minOSLabel: minOS)
             }
         }
     }

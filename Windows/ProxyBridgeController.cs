@@ -45,6 +45,9 @@ namespace ProxyLauncher
         private static bool _exeCacheValid;
         private static string _exeCacheCustomDir;
         private static string _exeCacheResult;
+        private static bool _verCacheValid;
+        private static string _verCacheCustomDir;
+        private static string _verCacheResult;
 
         public static void InvalidateExecutablePathCache()
         {
@@ -53,6 +56,9 @@ namespace ProxyLauncher
                 _exeCacheValid = false;
                 _exeCacheCustomDir = null;
                 _exeCacheResult = null;
+                _verCacheValid = false;
+                _verCacheCustomDir = null;
+                _verCacheResult = null;
             }
         }
 
@@ -216,6 +222,124 @@ namespace ProxyLauncher
         public static bool IsInstalled(string customDir)
         {
             return !string.IsNullOrEmpty(FindExecutablePath(customDir));
+        }
+
+        public static string GetInstalledVersion(string customDir)
+        {
+            string normalizedCustom = (customDir ?? "").Trim();
+            lock (ExeCacheLock)
+            {
+                if (_verCacheValid && string.Equals(_verCacheCustomDir, normalizedCustom, StringComparison.OrdinalIgnoreCase))
+                {
+                    return _verCacheResult;
+                }
+            }
+
+            string detected = DetectInstalledVersionUncached(normalizedCustom);
+            lock (ExeCacheLock)
+            {
+                _verCacheValid = true;
+                _verCacheCustomDir = normalizedCustom;
+                _verCacheResult = detected;
+            }
+            return detected;
+        }
+
+        private static string DetectInstalledVersionUncached(string customDir)
+        {
+            string cliPath = FindExecutablePath(customDir);
+            if (string.IsNullOrEmpty(cliPath)) return "";
+
+            string dir = Path.GetDirectoryName(cliPath);
+            List<string> binaries = new List<string>();
+            binaries.Add(cliPath);
+            if (!string.IsNullOrEmpty(dir))
+            {
+                binaries.Add(Path.Combine(dir, "ProxyBridge.exe"));
+                binaries.Add(Path.Combine(dir, "ProxyBridgeCore.dll"));
+            }
+
+            for (int i = 0; i < binaries.Count; i++)
+            {
+                string ver = ReadFileVersionSafe(binaries[i]);
+                if (!string.IsNullOrEmpty(ver)) return ver;
+            }
+
+            string regVer = FindDisplayVersionFromRegistry();
+            if (!string.IsNullOrEmpty(regVer)) return regVer;
+            return "";
+        }
+
+        private static string ReadFileVersionSafe(string filePath)
+        {
+            if (string.IsNullOrEmpty(filePath) || !File.Exists(filePath)) return "";
+            try
+            {
+                FileVersionInfo fvi = FileVersionInfo.GetVersionInfo(filePath);
+                if (fvi == null) return "";
+                string norm;
+                if (AppUpdater.TryParseValidVersion(fvi.ProductVersion, out norm)) return norm;
+                if (AppUpdater.TryParseValidVersion(fvi.FileVersion, out norm)) return norm;
+            }
+            catch { }
+            return "";
+        }
+
+        private static string FindDisplayVersionFromRegistry()
+        {
+            string[] keys = new string[]
+            {
+                @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
+                @"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall"
+            };
+            RegistryKey[] hives = new RegistryKey[] { Registry.LocalMachine, Registry.CurrentUser };
+
+            for (int h = 0; h < hives.Length; h++)
+            {
+                for (int k = 0; k < keys.Length; k++)
+                {
+                    try
+                    {
+                        using (RegistryKey root = hives[h].OpenSubKey(keys[k]))
+                        {
+                            if (root == null) continue;
+                            string[] subNames = root.GetSubKeyNames();
+                            for (int i = 0; i < subNames.Length; i++)
+                            {
+                                try
+                                {
+                                    using (RegistryKey sub = root.OpenSubKey(subNames[i]))
+                                    {
+                                        if (sub == null) continue;
+                                        string disp = sub.GetValue("DisplayName") as string;
+                                        if (disp != null && disp.IndexOf("ProxyBridge", StringComparison.OrdinalIgnoreCase) >= 0)
+                                        {
+                                            string dispVer = sub.GetValue("DisplayVersion") as string;
+                                            string norm;
+                                            if (AppUpdater.TryParseValidVersion(dispVer, out norm))
+                                            {
+                                                return norm;
+                                            }
+                                            // Fallback: parse trailing version from DisplayName such as "ProxyBridge 4.3.0"
+                                            string[] tokens = disp.Split(new char[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries);
+                                            for (int t = tokens.Length - 1; t >= 0; t--)
+                                            {
+                                                if (AppUpdater.TryParseValidVersion(tokens[t], out norm))
+                                                {
+                                                    return norm;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                catch { }
+                            }
+                        }
+                    }
+                    catch { }
+                }
+            }
+            return "";
         }
 
         private const int MaxProcessListUtf8Bytes = 20000;

@@ -569,6 +569,109 @@ internal static class WindowsTests
                 "Anthropic quoted DN with comma");
         });
 
+        RunTest("ProxyBridgeUpdater version parsing, URL trust, manifest/GitHub parsing, and guardrails", delegate()
+        {
+            // Underscore-suffixed ProxyBridge tags & version validation
+            string norm;
+            AssertTrue(AppUpdater.TryParseValidVersion("v4.4.1_Windows", out norm), "Parse v4.4.1_Windows");
+            AssertEqual("4.4.1", norm, "Underscore suffix must not corrupt patch digit");
+            AssertTrue(AppUpdater.TryParseValidVersion("v4.1.2_MacOS", out norm), "Parse v4.1.2_MacOS");
+            AssertEqual("4.1.2", norm, "Mixed-case underscore tag parsed");
+            AssertTrue(AppUpdater.TryParseValidVersion("4.3.0.0", out norm), "Parse 4-part PE FileVersion");
+            AssertEqual("4.3.0", norm, "4-part FileVersion normalized to triplet");
+            AssertTrue(!AppUpdater.TryParseValidVersion("", out norm), "Empty string rejected");
+            AssertTrue(!AppUpdater.TryParseValidVersion("0.0.0", out norm), "All-zero version rejected");
+            AssertTrue(!AppUpdater.TryParseValidVersion("unknown", out norm), "Garbage string rejected");
+
+            // Minimum compatible version check
+            AssertTrue(ProxyBridgeUpdater.IsVersionTooOld("3.9.9"), "3.9.9 < 4.0.0 is too old");
+            AssertTrue(!ProxyBridgeUpdater.IsVersionTooOld("4.0.0"), "4.0.0 is supported");
+            AssertTrue(!ProxyBridgeUpdater.IsVersionTooOld("4.3.0"), "4.3.0 is supported");
+            AssertTrue(!ProxyBridgeUpdater.IsVersionTooOld(""), "Unknown version must not false-alarm");
+            AssertTrue(!ProxyBridgeUpdater.IsVersionTooOld("bad"), "Unparseable version must not false-alarm");
+
+            // URL trust & sanitization
+            AssertTrue(ProxyBridgeUpdater.IsTrustedManifestUrl("https://download.interceptsuite.com/proxybridge.json"), "Allow official manifest");
+            AssertTrue(!ProxyBridgeUpdater.IsTrustedManifestUrl("http://download.interceptsuite.com/proxybridge.json"), "Reject HTTP manifest");
+            AssertTrue(!ProxyBridgeUpdater.IsTrustedManifestUrl("https://download.interceptsuite.com.evil.com/proxybridge.json"), "Reject spoofed manifest host");
+
+            AssertTrue(ProxyBridgeUpdater.IsTrustedReleaseUrl("https://github.com/InterceptSuite/ProxyBridge/releases/tag/v4.4.1_Windows"), "Allow official ProxyBridge release URL");
+            AssertTrue(!ProxyBridgeUpdater.IsTrustedReleaseUrl("https://github.com/OtherUser/ProxyBridge/releases"), "Reject other GitHub repo");
+            AssertTrue(!ProxyBridgeUpdater.IsTrustedReleaseUrl("https://evil.example.com/InterceptSuite/ProxyBridge/releases"), "Reject non-GitHub host");
+            AssertEqual(
+                ProxyBridgeUpdater.ReleasesPageUrl,
+                ProxyBridgeUpdater.SanitizeReleaseUrl("https://evil.example.com/phish"),
+                "Untrusted release URL falls back to official releases page");
+
+            // Manifest JSON parsing
+            string manifestJson =
+                "{\"windows\":{\"version\":\"4.4.1\",\"release_date\":\"2027-01-01\"," +
+                "\"download\":\"https://github.com/InterceptSuite/ProxyBridge/releases/download/v4.4.1_Windows/ProxyBridge-Setup-4.4.1.exe\"," +
+                "\"release_notes\":\"https://github.com/InterceptSuite/ProxyBridge/releases/tag/v4.4.1_Windows\"}," +
+                "\"macos\":{\"version\":\"4.4.0\",\"release_notes\":\"https://github.com/InterceptSuite/ProxyBridge/releases/tag/v4.4.0_Macos\"}}";
+            ProxyBridgeReleaseInfo parsedManifest;
+            AssertTrue(ProxyBridgeUpdater.ParseManifestJson(manifestJson, out parsedManifest), "Parse official manifest JSON");
+            AssertEqual("4.4.1", parsedManifest.Version, "Windows manifest version");
+            AssertEqual("https://github.com/InterceptSuite/ProxyBridge/releases/tag/v4.4.1_Windows", parsedManifest.HtmlUrl, "Windows manifest release_notes");
+
+            // Manifest with spoofed release_notes gets sanitized
+            string spoofedManifest = "{\"windows\":{\"version\":\"4.4.1\",\"release_notes\":\"https://evil.com/bad\"}}";
+            ProxyBridgeReleaseInfo sanitizedManifest;
+            AssertTrue(ProxyBridgeUpdater.ParseManifestJson(spoofedManifest, out sanitizedManifest), "Parse manifest with untrusted URL");
+            AssertEqual(ProxyBridgeUpdater.ReleasesPageUrl, sanitizedManifest.HtmlUrl, "Spoofed release_notes must sanitize to official releases page");
+
+            // GitHub Releases fallback JSON parsing (multi-platform tags, drafts, prereleases, highest version selection)
+            string ghJson = "[" +
+                "{\"tag_name\":\"v1.0.0_iOS\",\"draft\":false,\"prerelease\":false,\"html_url\":\"https://github.com/InterceptSuite/ProxyBridge/releases/tag/v1.0.0_iOS\",\"assets\":[{\"name\":\"ProxyBridge.ipa\"}]}," +
+                "{\"tag_name\":\"v4.9.0_Windows\",\"draft\":false,\"prerelease\":true,\"html_url\":\"https://github.com/InterceptSuite/ProxyBridge/releases/tag/v4.9.0_Windows\",\"assets\":[{\"name\":\"ProxyBridge-Setup-4.9.0.exe\"}]}," +
+                "{\"tag_name\":\"v4.3.0_Windows\",\"draft\":false,\"prerelease\":false,\"html_url\":\"https://github.com/InterceptSuite/ProxyBridge/releases/tag/v4.3.0_Windows\",\"assets\":[{\"name\":\"ProxyBridge-Setup-4.3.0.exe\"}]}," +
+                "{\"tag_name\":\"v4.4.1_Windows\",\"draft\":false,\"prerelease\":false,\"html_url\":\"https://github.com/InterceptSuite/ProxyBridge/releases/tag/v4.4.1_Windows\",\"assets\":[{\"name\":\"ProxyBridge-Setup-4.4.1.exe\"}]}," +
+                "{\"tag_name\":\"v4.4.0_Macos\",\"draft\":false,\"prerelease\":false,\"html_url\":\"https://github.com/InterceptSuite/ProxyBridge/releases/tag/v4.4.0_Macos\",\"assets\":[{\"name\":\"ProxyBridge.pkg\"}]}" +
+                "]";
+            ProxyBridgeReleaseInfo parsedGh;
+            AssertTrue(ProxyBridgeUpdater.ParseGitHubReleasesJson(ghJson, out parsedGh), "Parse GitHub multi-platform releases");
+            AssertEqual("4.4.1", parsedGh.Version, "Should pick highest stable Windows release and ignore iOS/macOS/prerelease");
+            AssertEqual("https://github.com/InterceptSuite/ProxyBridge/releases/tag/v4.4.1_Windows", parsedGh.HtmlUrl, "GitHub fallback html_url");
+
+            // Evaluation & major-version guardrail
+            ProxyBridgeCheckResult avail = ProxyBridgeUpdater.EvaluateRelease("4.3.0", parsedManifest);
+            AssertEqual(ProxyBridgeCheckStatus.Available, avail.Status, "4.3.0 -> 4.4.1 is Available");
+            AssertEqual("4.4.1", avail.Release.Version, "Available version is 4.4.1");
+
+            ProxyBridgeCheckResult upToDate = ProxyBridgeUpdater.EvaluateRelease("4.4.1", parsedManifest);
+            AssertEqual(ProxyBridgeCheckStatus.UpToDate, upToDate.Status, "4.4.1 vs 4.4.1 is UpToDate");
+
+            ProxyBridgeCheckResult newerLocal = ProxyBridgeUpdater.EvaluateRelease("4.5.0", parsedManifest);
+            AssertEqual(ProxyBridgeCheckStatus.UpToDate, newerLocal.Status, "4.5.0 vs 4.4.1 is UpToDate");
+
+            ProxyBridgeReleaseInfo v5 = new ProxyBridgeReleaseInfo { Version = "5.0.0", TagName = "v5.0.0_Windows", HtmlUrl = "https://github.com/InterceptSuite/ProxyBridge/releases/tag/v5.0.0_Windows" };
+            ProxyBridgeCheckResult majorNotice = ProxyBridgeUpdater.EvaluateRelease("4.4.1", v5);
+            AssertEqual(ProxyBridgeCheckStatus.MajorVersionNotice, majorNotice.Status, "4.4.1 -> 5.0.0 triggers MajorVersionNotice");
+
+            ProxyBridgeCheckResult majorAlreadyInstalled = ProxyBridgeUpdater.EvaluateRelease("5.0.0", v5);
+            AssertEqual(ProxyBridgeCheckStatus.UpToDate, majorAlreadyInstalled.Status, "5.0.0 vs 5.0.0 is UpToDate");
+
+            ProxyBridgeCheckResult unknownLocal = ProxyBridgeUpdater.EvaluateRelease("", parsedManifest);
+            AssertEqual(ProxyBridgeCheckStatus.Available, unknownLocal.Status, "Unknown local version reports latest stable release");
+
+            // Config round-trip for LastProxyBridgeUpdateCheckAt
+            string tmpCfgDir = Path.Combine(Path.GetTempPath(), "pl_pbupd_cfg_" + Guid.NewGuid().ToString("N").Substring(0, 8));
+            try
+            {
+                ConfigStore store = new ConfigStore(tmpCfgDir);
+                ProxyConfig cfg = new ProxyConfig();
+                cfg.LastProxyBridgeUpdateCheckAt = 1798800000.0;
+                AssertTrue(store.Save(cfg), "Save config with LastProxyBridgeUpdateCheckAt");
+                ProxyConfig loaded = store.Load();
+                AssertEqual(1798800000.0, loaded.LastProxyBridgeUpdateCheckAt, "Round-trip LastProxyBridgeUpdateCheckAt");
+                AssertEqual(1798800000.0, loaded.Clone().LastProxyBridgeUpdateCheckAt, "Clone preserves LastProxyBridgeUpdateCheckAt");
+            }
+            finally
+            {
+                try { if (Directory.Exists(tmpCfgDir)) Directory.Delete(tmpCfgDir, true); } catch { }
+            }
+        });
+
         Console.WriteLine(string.Format("==> Windows tests finished: {0} passed, {1} failed", _passed, _failed));
         return _failed == 0 ? 0 : 1;
     }

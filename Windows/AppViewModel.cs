@@ -40,6 +40,7 @@ namespace ProxyLauncher
         private CancellationTokenSource _tunDebounceCts;
         private CancellationTokenSource _tunAutoResumeCts;
         private CancellationTokenSource _updateCheckCts;
+        private CancellationTokenSource _pbUpdateCheckCts;
         private CancellationTokenSource _updateDownloadCts;
         private CancellationTokenSource _startupRescanCts;
         private DateTime _lastAppScanUtc = DateTime.MinValue;
@@ -67,12 +68,17 @@ namespace ProxyLauncher
         public string ActiveTunAdapterName { get; private set; }
         public bool PausedByTunConflict { get; private set; }
         public bool IsProxyBridgeBannerDismissed { get; private set; }
+        public bool IsProxyBridgeOutdatedBannerDismissed { get; private set; }
+        public string ProxyBridgeVersion { get; private set; }
         public UpdateState UpdateState { get; private set; }
+        public ProxyBridgeUpdateState ProxyBridgeUpdateState { get; private set; }
 
         public string CurrentVersion { get { return AppInstaller.AppVersionString; } }
         public bool IsAdmin { get { return Win32Interop.IsRunningAsAdmin(); } }
         public bool IsRunningFromInstallDir { get { return AppInstaller.IsRunningFromInstallDir; } }
         public bool ShowProxyBridgeInstallBanner { get { return !IsProxyBridgeInstalled && !IsProxyBridgeBannerDismissed; } }
+        public bool IsProxyBridgeVersionTooOld { get { return IsProxyBridgeInstalled && ProxyBridgeUpdater.IsVersionTooOld(ProxyBridgeVersion); } }
+        public bool ShowProxyBridgeOutdatedBanner { get { return IsProxyBridgeVersionTooOld && !IsProxyBridgeOutdatedBannerDismissed; } }
         public bool ShowUpdateBanner
         {
             get
@@ -118,8 +124,11 @@ namespace ProxyLauncher
             ActiveScreen = ActiveScreen.Apps();
             PbLogs = new List<ProxyBridgeLogLine>();
             UpdateState = UpdateState.Idle();
+            ProxyBridgeUpdateState = ProxyBridgeUpdateState.Idle();
+            ProxyBridgeVersion = "";
 
             Config = _store.Load();
+            ProxyBridgeVersion = ProxyBridgeController.GetInstalledVersion(Config.ProxyBridgeCustomDir);
             if (IsAdmin)
             {
                 LaunchAtLoginManager.UpgradeRegistryToElevatedTaskIfNeeded();
@@ -246,6 +255,7 @@ namespace ProxyLauncher
                         if (!_disposed && Config.AutoCheckUpdates)
                         {
                             CheckForUpdatesAsync(false);
+                            MaybeRunScheduledProxyBridgeUpdateCheck();
                         }
                     });
                 }
@@ -326,19 +336,20 @@ namespace ProxyLauncher
                         double updateExtra = ShowUpdateBanner ? 42 : 0;
                         double tunExtra = !string.IsNullOrEmpty(ActiveTunAdapterName) ? 40 : 0;
                         double pbInstallExtra = ShowProxyBridgeInstallBanner ? 40 : 0;
+                        double pbOutdatedExtra = ShowProxyBridgeOutdatedBanner ? 40 : 0;
                         double adminExtra = (IsProxyBridgeInstalled && Config.ProxyBridgeEnabled && !IsAdmin) ? 40 : 0;
                         double errorExtra = (PbState.Kind == ProxyBridgeEngineStateKind.Error && IsProxyBridgeInstalled && Config.ProxyBridgeEnabled) ? 44 : 0;
                         double alertExtra = PendingAlert != null ? 66 : 0;
                         double gridHeight = visibleRows * 86 + 22;
-                        return new Size(336, headerHeight + updateExtra + tunExtra + pbInstallExtra + adminExtra + errorExtra + alertExtra + gridHeight);
+                        return new Size(336, headerHeight + updateExtra + tunExtra + pbInstallExtra + pbOutdatedExtra + adminExtra + errorExtra + alertExtra + gridHeight);
                     case ActiveScreenKind.AddApps:
                         return new Size(364, 440);
                     case ActiveScreenKind.Logs:
                         return new Size(364, 400);
                     case ActiveScreenKind.Settings:
-                        double baseSettingsH = IsProxyBridgeInstalled ? (IsAdmin ? 520 : 550) : 495;
+                        double baseSettingsH = IsProxyBridgeInstalled ? (IsAdmin ? 550 : 575) : 495;
                         if (!IsRunningFromInstallDir) baseSettingsH += 68;
-                        return new Size(336, Math.Min(baseSettingsH, 560));
+                        return new Size(336, Math.Min(baseSettingsH, 585));
                     case ActiveScreenKind.AppDetail:
                         double detailH = IsProxyBridgeInstalled ? 390 : 280;
                         if (IsProxyBridgeInstalled && !string.IsNullOrEmpty(ActiveScreen.AppPath))
@@ -1943,12 +1954,45 @@ namespace ProxyLauncher
         public void RecheckProxyBridgeInstallation()
         {
             ProxyBridgeController.InvalidateExecutablePathCache();
+            ProxyBridgeVersion = ProxyBridgeController.GetInstalledVersion(Config.ProxyBridgeCustomDir);
+
             if (IsProxyBridgeInstalled)
             {
+                if (!IsProxyBridgeVersionTooOld)
+                {
+                    IsProxyBridgeOutdatedBannerDismissed = false;
+                }
+
+                // Re-evaluate cached remote release against the freshly detected local version
+                if (ProxyBridgeUpdateState != null && ProxyBridgeUpdateState.Release != null)
+                {
+                    ProxyBridgeCheckResult reEval = ProxyBridgeUpdater.EvaluateRelease(ProxyBridgeVersion, ProxyBridgeUpdateState.Release);
+                    if (reEval.Status == ProxyBridgeCheckStatus.UpToDate)
+                    {
+                        ProxyBridgeUpdateState = ProxyBridgeUpdateState.UpToDate();
+                    }
+                    else if (reEval.Status == ProxyBridgeCheckStatus.Available && reEval.Release != null)
+                    {
+                        ProxyBridgeUpdateState = ProxyBridgeUpdateState.Available(reEval.Release);
+                    }
+                    else if (reEval.Status == ProxyBridgeCheckStatus.MajorVersionNotice && reEval.Release != null)
+                    {
+                        ProxyBridgeUpdateState = ProxyBridgeUpdateState.MajorVersionNotice(reEval.Release);
+                    }
+                }
+
+                string verSuffix = string.IsNullOrEmpty(ProxyBridgeVersion) ? "" : (" v" + ProxyBridgeVersion);
                 if (!IsAdmin)
                 {
                     PbState = ProxyBridgeEngineState.NeedAdmin();
-                    ShowToast(ToastKind.Info, "已检测到 ProxyBridge（需以管理员权限启动生效）");
+                    if (IsProxyBridgeVersionTooOld)
+                    {
+                        ShowToast(ToastKind.Warning, string.Format("已检测到 ProxyBridge{0}（版本过旧，建议升级至 v{1}+）", verSuffix, ProxyBridgeUpdater.MinSupportedVersion));
+                    }
+                    else
+                    {
+                        ShowToast(ToastKind.Info, string.Format("已检测到 ProxyBridge{0}（需以管理员权限启动生效）", verSuffix));
+                    }
                 }
                 else
                 {
@@ -1957,11 +2001,25 @@ namespace ProxyLauncher
                     {
                         Task.Run(async delegate() { await ApplyProxyBridgeNowAsync(); });
                     }
-                    ShowToast(ToastKind.Success, "已检测到 ProxyBridge");
+                    if (IsProxyBridgeVersionTooOld)
+                    {
+                        ShowToast(ToastKind.Warning, string.Format("已检测到 ProxyBridge{0}（版本过旧，建议升级至 v{1}+）", verSuffix, ProxyBridgeUpdater.MinSupportedVersion));
+                    }
+                    else if (ProxyBridgeUpdateState != null && ProxyBridgeUpdateState.Kind == ProxyBridgeUpdateStateKind.UpToDate)
+                    {
+                        ShowToast(ToastKind.Success, string.Format("已检测到 ProxyBridge{0}（已是最新）", verSuffix));
+                    }
+                    else
+                    {
+                        ShowToast(ToastKind.Success, string.Format("已检测到 ProxyBridge{0}", verSuffix));
+                    }
                 }
             }
             else
             {
+                ProxyBridgeVersion = "";
+                IsProxyBridgeOutdatedBannerDismissed = false;
+                ProxyBridgeUpdateState = ProxyBridgeUpdateState.Idle();
                 PbState = ProxyBridgeEngineState.NotInstalled();
                 ShowToast(ToastKind.Warning, "未检测到 ProxyBridge，请先安装");
             }
@@ -1971,11 +2029,37 @@ namespace ProxyLauncher
 
         public void OpenProxyBridgeDownloadPage()
         {
+            OpenProxyBridgeDownloadPage(null);
+        }
+
+        public void OpenProxyBridgeDownloadPage(string overrideUrl)
+        {
+            string candidate = !string.IsNullOrWhiteSpace(overrideUrl)
+                ? overrideUrl
+                : (ProxyBridgeUpdateState != null && ProxyBridgeUpdateState.Release != null
+                    ? ProxyBridgeUpdateState.Release.HtmlUrl
+                    : "");
+            string url = ProxyBridgeUpdater.SanitizeReleaseUrl(candidate);
             try
             {
-                Process.Start(new ProcessStartInfo("https://github.com/InterceptSuite/ProxyBridge/releases") { UseShellExecute = true });
+                Process.Start(new ProcessStartInfo(url) { UseShellExecute = true });
+                if (IsProxyBridgeInstalled && PbState != null && PbState.IsActive)
+                {
+                    ShowToast(ToastKind.Info, "已打开下载页；运行安装器前建议先关顶部总开关，装完点「重新检测」");
+                }
             }
-            catch { }
+            catch (Exception ex)
+            {
+                ShowToast(ToastKind.Error, "无法打开浏览器：" + ex.Message);
+            }
+        }
+
+        public void DismissProxyBridgeOutdatedBanner()
+        {
+            if (IsProxyBridgeOutdatedBannerDismissed) return;
+            IsProxyBridgeOutdatedBannerDismissed = true;
+            NotifyStateChanged();
+            NotifyPreferredSize();
         }
 
         public void TriggerRestartAsAdmin(string extraArgs)
@@ -2166,14 +2250,27 @@ namespace ProxyLauncher
             return (DateTime.UtcNow - new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc)).TotalSeconds;
         }
 
+        private const double ProxyBridgeUpdateIntervalSeconds = 259200.0; // 3 days
+
         private void MaybeRunScheduledUpdateCheck()
         {
             if (_disposed || !Config.AutoCheckUpdates) return;
-            if (UpdateState != null && UpdateState.IsBusy) return;
             double now = CurrentUnixSeconds();
-            if (now - Config.LastUpdateCheckAt >= 86400.0)
+            if ((UpdateState == null || !UpdateState.IsBusy) && now - Config.LastUpdateCheckAt >= 86400.0)
             {
                 CheckForUpdatesAsync(false);
+            }
+            MaybeRunScheduledProxyBridgeUpdateCheck();
+        }
+
+        private void MaybeRunScheduledProxyBridgeUpdateCheck()
+        {
+            if (_disposed || !Config.AutoCheckUpdates || !IsProxyBridgeInstalled) return;
+            if (ProxyBridgeUpdateState != null && ProxyBridgeUpdateState.IsBusy) return;
+            double now = CurrentUnixSeconds();
+            if (now - Config.LastProxyBridgeUpdateCheckAt >= ProxyBridgeUpdateIntervalSeconds)
+            {
+                CheckProxyBridgeUpdateAsync(false);
             }
         }
 
@@ -2219,6 +2316,10 @@ namespace ProxyLauncher
         public void CheckForUpdatesAsync(bool manual)
         {
             if (_disposed) return;
+            if (manual && IsProxyBridgeInstalled)
+            {
+                CheckProxyBridgeUpdateAsync(true);
+            }
             if (UpdateState != null && UpdateState.IsBusy) return;
 
             UpdateReleaseInfo prevRelease = UpdateState != null ? UpdateState.Release : null;
@@ -2297,6 +2398,76 @@ namespace ProxyLauncher
                         {
                             ShowToast(ToastKind.Success, "当前已是最新版本 v" + CurrentVersion);
                         }
+                    }
+                });
+            });
+        }
+
+        public void CheckProxyBridgeUpdateAsync(bool manual)
+        {
+            if (_disposed || !IsProxyBridgeInstalled) return;
+            if (ProxyBridgeUpdateState != null && ProxyBridgeUpdateState.IsBusy) return;
+
+            ProxyBridgeReleaseInfo prevRelease = ProxyBridgeUpdateState != null ? ProxyBridgeUpdateState.Release : null;
+
+            if (_pbUpdateCheckCts != null)
+            {
+                try { _pbUpdateCheckCts.Cancel(); } catch { }
+            }
+            CancellationTokenSource cts = new CancellationTokenSource();
+            _pbUpdateCheckCts = cts;
+
+            if (manual)
+            {
+                ProxyBridgeController.InvalidateExecutablePathCache();
+                ProxyBridgeVersion = ProxyBridgeController.GetInstalledVersion(Config.ProxyBridgeCustomDir);
+                ProxyBridgeUpdateState = ProxyBridgeUpdateState.Checking(prevRelease);
+                NotifyStateChanged();
+            }
+
+            string installedVer = ProxyBridgeVersion;
+            string proxyUrl = Config.ProxyURL;
+            bool proxyOnline = ProxyStatus != null && ProxyStatus.IsOnline;
+
+            Task.Run(async delegate()
+            {
+                ProxyBridgeCheckResult res = await ProxyBridgeUpdater.CheckForUpdatesAsync(installedVer, proxyUrl, proxyOnline, cts.Token);
+                if (_disposed || cts.IsCancellationRequested) return;
+
+                RunOnUI(delegate()
+                {
+                    if (_disposed || !IsProxyBridgeInstalled) return;
+
+                    switch (res.Status)
+                    {
+                        case ProxyBridgeCheckStatus.Failed:
+                            if (manual)
+                            {
+                                ProxyBridgeUpdateState = ProxyBridgeUpdateState.Error(res.ErrorMessage, prevRelease);
+                                NotifyStateChanged();
+                            }
+                            break;
+
+                        case ProxyBridgeCheckStatus.UpToDate:
+                            Config.LastProxyBridgeUpdateCheckAt = CurrentUnixSeconds();
+                            SaveConfig();
+                            ProxyBridgeUpdateState = ProxyBridgeUpdateState.UpToDate();
+                            NotifyStateChanged();
+                            break;
+
+                        case ProxyBridgeCheckStatus.Available:
+                            Config.LastProxyBridgeUpdateCheckAt = CurrentUnixSeconds();
+                            SaveConfig();
+                            ProxyBridgeUpdateState = ProxyBridgeUpdateState.Available(res.Release);
+                            NotifyStateChanged();
+                            break;
+
+                        case ProxyBridgeCheckStatus.MajorVersionNotice:
+                            Config.LastProxyBridgeUpdateCheckAt = CurrentUnixSeconds();
+                            SaveConfig();
+                            ProxyBridgeUpdateState = ProxyBridgeUpdateState.MajorVersionNotice(res.Release);
+                            NotifyStateChanged();
+                            break;
                     }
                 });
             });
@@ -2685,6 +2856,10 @@ namespace ProxyLauncher
             if (_updateCheckCts != null)
             {
                 try { _updateCheckCts.Cancel(); } catch { }
+            }
+            if (_pbUpdateCheckCts != null)
+            {
+                try { _pbUpdateCheckCts.Cancel(); } catch { }
             }
             if (_updateDownloadCts != null)
             {

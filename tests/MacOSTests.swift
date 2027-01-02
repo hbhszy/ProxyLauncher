@@ -287,6 +287,90 @@ struct MacOSTestRunner {
             try assertTrue(CompanionDiscovery.matchesRulePattern("*/.codex/*", fullPath: "/Users/u/.codex/plugins/extension-host", exeName: "extension-host"), "Path pattern matches full path")
         }
 
+        runTest("ProxyBridgeUpdater parsing, URL trust, macOS < 15 guardrail, and major version guardrail") {
+            // Underscore tag parsing & version validation
+            try assertEqual("4.4.0", AppUpdater.parseValidVersion("v4.4.0_Macos") ?? "", "Parse v4.4.0_Macos")
+            try assertEqual("4.1.2", AppUpdater.parseValidVersion("v4.1.2_MacOS") ?? "", "Parse mixed-case v4.1.2_MacOS")
+            try assertTrue(AppUpdater.parseValidVersion("") == nil, "Empty version rejected")
+            try assertTrue(AppUpdater.parseValidVersion("0.0.0") == nil, "Zero version rejected")
+            try assertTrue(AppUpdater.parseValidVersion("invalid") == nil, "Invalid version rejected")
+
+            // Minimum compatible version check (macOS 4.1.3+)
+            try assertTrue(ProxyBridgeUpdater.isVersionTooOld("4.1.2"), "4.1.2 < 4.1.3 is too old")
+            try assertTrue(!ProxyBridgeUpdater.isVersionTooOld("4.1.3"), "4.1.3 is supported")
+            try assertTrue(!ProxyBridgeUpdater.isVersionTooOld("4.3.0"), "4.3.0 is supported")
+            try assertTrue(!ProxyBridgeUpdater.isVersionTooOld(nil), "nil version must not false-alarm")
+
+            // URL trust & sanitization
+            try assertTrue(ProxyBridgeUpdater.isTrustedManifestURL("https://download.interceptsuite.com/proxybridge.json"), "Allow official manifest")
+            try assertTrue(!ProxyBridgeUpdater.isTrustedManifestURL("http://download.interceptsuite.com/proxybridge.json"), "Reject HTTP manifest")
+            try assertTrue(!ProxyBridgeUpdater.isTrustedManifestURL("https://download.interceptsuite.com.evil.com/proxybridge.json"), "Reject spoofed host")
+            try assertTrue(ProxyBridgeUpdater.isTrustedReleaseURL("https://github.com/InterceptSuite/ProxyBridge/releases/tag/v4.4.0_Macos"), "Allow official release URL")
+            try assertTrue(!ProxyBridgeUpdater.isTrustedReleaseURL("https://github.com/Other/ProxyBridge/releases"), "Reject unrelated repo")
+            try assertEqual(ProxyBridgeUpdater.releasesPageURL, ProxyBridgeUpdater.sanitizeReleaseURL("https://evil.example/bad"), "Sanitize untrusted URL")
+
+            // Manifest parsing
+            let manifestJSON = """
+            {
+              "windows": {"version": "4.4.1", "release_notes": "https://github.com/InterceptSuite/ProxyBridge/releases/tag/v4.4.1_Windows"},
+              "macos": {"version": "4.4.0", "release_date": "2027-01-01", "release_notes": "https://github.com/InterceptSuite/ProxyBridge/releases/tag/v4.4.0_Macos"}
+            }
+            """.data(using: .utf8)!
+            let parsedManifest = ProxyBridgeUpdater.parseManifest(data: manifestJSON)
+            try assertTrue(parsedManifest != nil, "Manifest parses macos entry")
+            try assertEqual("4.4.0", parsedManifest?.version ?? "", "macOS manifest version")
+            try assertEqual("https://github.com/InterceptSuite/ProxyBridge/releases/tag/v4.4.0_Macos", parsedManifest?.htmlURL ?? "", "macOS manifest release_notes")
+
+            // GitHub releases fallback parsing
+            let ghJSON = """
+            [
+              {"tag_name": "v4.4.1_Windows", "draft": false, "prerelease": false, "html_url": "https://github.com/InterceptSuite/ProxyBridge/releases/tag/v4.4.1_Windows", "assets": [{"name": "ProxyBridge-Setup-4.4.1.exe"}]},
+              {"tag_name": "v4.9.0_Macos", "draft": false, "prerelease": true, "html_url": "https://github.com/InterceptSuite/ProxyBridge/releases/tag/v4.9.0_Macos", "assets": [{"name": "ProxyBridge.pkg"}]},
+              {"tag_name": "v4.1.2_MacOS", "draft": false, "prerelease": false, "html_url": "https://github.com/InterceptSuite/ProxyBridge/releases/tag/v4.1.2_MacOS", "assets": [{"name": "ProxyBridge.pkg"}]},
+              {"tag_name": "v4.4.0_Macos", "draft": false, "prerelease": false, "html_url": "https://github.com/InterceptSuite/ProxyBridge/releases/tag/v4.4.0_Macos", "assets": [{"name": "ProxyBridge.pkg"}]}
+            ]
+            """.data(using: .utf8)!
+            let parsedGH = ProxyBridgeUpdater.parseGitHubReleases(data: ghJSON)
+            try assertEqual("4.4.0", parsedGH?.version ?? "", "Pick highest stable macOS release")
+
+            let rel440 = parsedManifest!
+            // macOS 15+ normal upgrade
+            if case let .available(r) = ProxyBridgeUpdater.evaluateRelease(installedVersion: "4.3.0", remote: rel440, macOSMajorVersion: 15) {
+                try assertEqual("4.4.0", r.version, "macOS 15 gets 4.4.0")
+            } else {
+                try assertTrue(false, "Expected .available(4.4.0) on macOS 15")
+            }
+            try assertEqual(.upToDate, ProxyBridgeUpdater.evaluateRelease(installedVersion: "4.4.0", remote: rel440, macOSMajorVersion: 15), "4.4.0 vs 4.4.0 is upToDate")
+
+            // macOS 14 on 4.3.0 encountering 4.4.0 -> osUnsupported
+            try assertEqual(
+                .osUnsupported(latestVersion: "4.4.0", minOSLabel: "macOS 15+"),
+                ProxyBridgeUpdater.evaluateRelease(installedVersion: "4.3.0", remote: rel440, macOSMajorVersion: 14),
+                "macOS 14 on 4.3.0 must not recommend 4.4.0"
+            )
+
+            // macOS 13 on 4.1.3 encountering 4.4.0 -> capped at 4.3.0
+            if case let .available(capped) = ProxyBridgeUpdater.evaluateRelease(installedVersion: "4.1.3", remote: rel440, macOSMajorVersion: 13) {
+                try assertEqual("4.3.0", capped.version, "macOS 13 < 4.3.0 capped at 4.3.0")
+                try assertEqual(ProxyBridgeUpdater.macOSLegacyReleaseURL, capped.htmlURL, "Points to v4.3.0_Macos release tag")
+            } else {
+                try assertTrue(false, "Expected capped .available(4.3.0) on macOS 13")
+            }
+
+            // Major version >= 5 guardrail on macOS 15
+            let rel500 = ProxyBridgeReleaseInfo(version: "5.0.0", tagName: "v5.0.0_Macos", htmlURL: "https://github.com/InterceptSuite/ProxyBridge/releases/tag/v5.0.0_Macos", releaseDate: "", note: "")
+            if case let .majorVersionNotice(r) = ProxyBridgeUpdater.evaluateRelease(installedVersion: "4.4.0", remote: rel500, macOSMajorVersion: 15) {
+                try assertEqual("5.0.0", r.version, "5.0.0 triggers majorVersionNotice")
+            } else {
+                try assertTrue(false, "Expected .majorVersionNotice(5.0.0)")
+            }
+
+            // Config Codable backward compatibility for lastProxyBridgeUpdateCheckAt
+            let legacyJSON = #"{"proxyURL":"http://127.0.0.1:7897"}"#.data(using: .utf8)!
+            let legacyCfg = try JSONDecoder().decode(ProxyConfig.self, from: legacyJSON)
+            try assertEqual(0, legacyCfg.lastProxyBridgeUpdateCheckAt, "Legacy config defaults lastProxyBridgeUpdateCheckAt to 0")
+        }
+
         print("==> macOS tests finished: \(passed) passed, \(failed) failed")
         if failed > 0 {
             exit(1)

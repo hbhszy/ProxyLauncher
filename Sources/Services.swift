@@ -798,7 +798,12 @@ struct UpdateError: LocalizedError, Sendable {
 
 private final class TrustedRedirectSessionDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
     private let lock = NSLock()
+    private let urlValidator: @Sendable (String) -> Bool
     private var rejectedError: UpdateError?
+
+    init(urlValidator: @escaping @Sendable (String) -> Bool = { AppUpdater.isTrustedGitHubURL($0) }) {
+        self.urlValidator = urlValidator
+    }
 
     func currentError() -> UpdateError? {
         lock.lock()
@@ -813,7 +818,7 @@ private final class TrustedRedirectSessionDelegate: NSObject, URLSessionTaskDele
         newRequest request: URLRequest,
         completionHandler: @escaping (URLRequest?) -> Void
     ) {
-        if let target = request.url?.absoluteString, AppUpdater.isTrustedGitHubURL(target) {
+        if let target = request.url?.absoluteString, urlValidator(target) {
             completionHandler(request)
         } else {
             let host = request.url?.host ?? "unknown"
@@ -1002,22 +1007,47 @@ enum AppUpdater {
         return "1.2.1"
     }
 
-    static func normalizeVersion(_ raw: String) -> String {
+    static func parseValidVersion(_ raw: String) -> String? {
         var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !s.isEmpty else { return nil }
         if s.hasPrefix("v") || s.hasPrefix("V") {
             s.removeFirst()
         }
-        if let idx = s.firstIndex(of: "-") {
+        if let idx = s.firstIndex(where: { $0 == "-" || $0 == "+" || $0 == "_" }) {
             s = String(s[..<idx])
         }
-        if let idx = s.firstIndex(of: "+") {
-            s = String(s[..<idx])
+        s = s.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !s.isEmpty else { return nil }
+
+        let segments = s.split(separator: ".", omittingEmptySubsequences: false)
+        guard !segments.isEmpty else { return nil }
+
+        guard let major = Int(segments[0]), major >= 0 else { return nil }
+        let minor: Int
+        if segments.count > 1 {
+            guard let m = Int(segments[1]), m >= 0 else { return nil }
+            minor = m
+        } else {
+            minor = 0
         }
-        let parts = s.split(separator: ".").map { Int($0) ?? 0 }
-        let major = parts.count > 0 ? parts[0] : 0
-        let minor = parts.count > 1 ? parts[1] : 0
-        let patch = parts.count > 2 ? parts[2] : 0
+        let patch: Int
+        if segments.count > 2 {
+            guard let p = Int(segments[2]), p >= 0 else { return nil }
+            patch = p
+        } else {
+            patch = 0
+        }
+        guard !(major == 0 && minor == 0 && patch == 0) else { return nil }
         return "\(major).\(minor).\(patch)"
+    }
+
+    static func normalizeVersion(_ raw: String) -> String {
+        parseValidVersion(raw) ?? "0.0.0"
+    }
+
+    static func majorVersion(_ raw: String) -> Int {
+        let parts = normalizeVersion(raw).split(separator: ".").map { Int($0) ?? 0 }
+        return parts.first ?? 0
     }
 
     static func compareVersions(_ lhs: String, _ rhs: String) -> Int {
@@ -1104,16 +1134,23 @@ enum AppUpdater {
         return try await operation(directCfg)
     }
 
-    private static func fetchData(urlString: String, config: URLSessionConfiguration) async throws -> Data {
-        guard isTrustedGitHubURL(urlString), let url = URL(string: urlString) else {
+    private static func fetchData(
+        urlString: String,
+        config: URLSessionConfiguration,
+        acceptHeader: String = "application/vnd.github+json",
+        urlValidator: @escaping @Sendable (String) -> Bool = { AppUpdater.isTrustedGitHubURL($0) }
+    ) async throws -> Data {
+        guard urlValidator(urlString), let url = URL(string: urlString) else {
             throw UpdateError(message: "无效或不受信任的请求地址")
         }
         var request = URLRequest(url: url)
         request.httpMethod = "GET"
         request.setValue("ProxyLauncher/\(currentVersion)", forHTTPHeaderField: "User-Agent")
-        request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+        if !acceptHeader.isEmpty {
+            request.setValue(acceptHeader, forHTTPHeaderField: "Accept")
+        }
 
-        let redirectDelegate = TrustedRedirectSessionDelegate()
+        let redirectDelegate = TrustedRedirectSessionDelegate(urlValidator: urlValidator)
         let session = URLSession(configuration: config, delegate: redirectDelegate, delegateQueue: nil)
         defer { session.finishTasksAndInvalidate() }
 
@@ -1131,7 +1168,7 @@ enum AppUpdater {
         if let redirErr = redirectDelegate.currentError() {
             throw redirErr
         }
-        if let finalURL = response.url?.absoluteString, !isTrustedGitHubURL(finalURL) {
+        if let finalURL = response.url?.absoluteString, !urlValidator(finalURL) {
             throw UpdateError(message: "更新请求最终地址不受信任")
         }
         if let httpResp = response as? HTTPURLResponse, !(200...299).contains(httpResp.statusCode) {
@@ -1144,6 +1181,24 @@ enum AppUpdater {
             throw UpdateError(message: "服务器返回异常（HTTP \(httpResp.statusCode)）")
         }
         return data
+    }
+
+    static func fetchDataWithProxyFallback(
+        urlString: String,
+        acceptHeader: String,
+        urlValidator: @escaping @Sendable (String) -> Bool,
+        proxyURL: String,
+        proxyOnline: Bool,
+        timeout: TimeInterval
+    ) async throws -> Data {
+        try await executeWithProxyFallback(proxyURL: proxyURL, proxyOnline: proxyOnline, timeout: timeout) { cfg in
+            try await fetchData(
+                urlString: urlString,
+                config: cfg,
+                acceptHeader: acceptHeader,
+                urlValidator: urlValidator
+            )
+        }
     }
 
     static func checkForUpdates(
@@ -1533,5 +1588,218 @@ enum AppUpdater {
         value
             .replacingOccurrences(of: "\\", with: "\\\\")
             .replacingOccurrences(of: "\"", with: "\\\"")
+    }
+}
+
+// MARK: - ProxyBridge 引擎版本与升级检查
+
+enum ProxyBridgeCheckResult: Equatable, Sendable {
+    case upToDate
+    case available(ProxyBridgeReleaseInfo)
+    case majorVersionNotice(ProxyBridgeReleaseInfo)
+    case osUnsupported(latestVersion: String, minOSLabel: String)
+    case failed(String)
+}
+
+enum ProxyBridgeUpdater {
+    static let manifestURL = "https://download.interceptsuite.com/proxybridge.json"
+    static let githubReleasesAPIURL = "https://api.github.com/repos/InterceptSuite/ProxyBridge/releases?per_page=15"
+    static let releasesPageURL = "https://github.com/InterceptSuite/ProxyBridge/releases"
+    static let minSupportedVersion = "4.1.3"
+    static let maxSupportedMajorVersion = 4
+    static let macOS15RequiredVersion = "4.4.0"
+    static let macOSLegacyMaxVersion = "4.3.0"
+    static let macOSLegacyReleaseURL = "https://github.com/InterceptSuite/ProxyBridge/releases/tag/v4.3.0_Macos"
+
+    static func isTrustedManifestURL(_ raw: String) -> Bool {
+        guard let url = URL(string: raw),
+              url.scheme?.lowercased() == "https",
+              let host = url.host?.lowercased() else {
+            return false
+        }
+        return host == "download.interceptsuite.com" || AppUpdater.isTrustedGitHubURL(raw)
+    }
+
+    static func isTrustedReleaseURL(_ raw: String) -> Bool {
+        guard let url = URL(string: raw),
+              url.scheme?.lowercased() == "https",
+              url.host?.lowercased() == "github.com" else {
+            return false
+        }
+        let lowerPath = url.path.lowercased()
+        return lowerPath.hasPrefix("/interceptsuite/proxybridge/")
+            || lowerPath == "/interceptsuite/proxybridge"
+    }
+
+    static func sanitizeReleaseURL(_ raw: String?) -> String {
+        if let s = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !s.isEmpty,
+           isTrustedReleaseURL(s) {
+            return s
+        }
+        return releasesPageURL
+    }
+
+    static func isVersionTooOld(_ installedVersion: String?) -> Bool {
+        guard let raw = installedVersion,
+              let norm = AppUpdater.parseValidVersion(raw) else {
+            return false
+        }
+        return AppUpdater.compareVersions(norm, minSupportedVersion) < 0
+    }
+
+    static func parseManifest(data: Data) -> ProxyBridgeReleaseInfo? {
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let mac = root["macos"] as? [String: Any],
+              let rawVer = mac["version"] as? String,
+              let normVer = AppUpdater.parseValidVersion(rawVer) else {
+            return nil
+        }
+        let notesURL = sanitizeReleaseURL(mac["release_notes"] as? String)
+        let releaseDate = (mac["release_date"] as? String) ?? ""
+        return ProxyBridgeReleaseInfo(
+            version: normVer,
+            tagName: "v\(normVer)_Macos",
+            htmlURL: notesURL,
+            releaseDate: releaseDate,
+            note: ""
+        )
+    }
+
+    static func parseGitHubReleases(data: Data) -> ProxyBridgeReleaseInfo? {
+        guard let list = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
+            return nil
+        }
+
+        var best: ProxyBridgeReleaseInfo? = nil
+        for item in list {
+            if (item["draft"] as? Bool) == true || (item["prerelease"] as? Bool) == true {
+                continue
+            }
+            let tagName = (item["tag_name"] as? String) ?? ""
+            let lowerTag = tagName.lowercased()
+            var isMac = lowerTag.hasSuffix("_macos")
+
+            if !isMac {
+                let otherOSTag = lowerTag.hasSuffix("_windows")
+                    || lowerTag.hasSuffix("_linux")
+                    || lowerTag.hasSuffix("_android")
+                    || lowerTag.hasSuffix("_ios")
+                if !otherOSTag, let assets = item["assets"] as? [[String: Any]] {
+                    for asset in assets {
+                        let name = ((asset["name"] as? String) ?? "").lowercased()
+                        if name.hasSuffix(".pkg") || name.hasSuffix(".dmg") {
+                            isMac = true
+                            break
+                        }
+                    }
+                }
+            }
+
+            guard isMac, let normVer = AppUpdater.parseValidVersion(tagName) else {
+                continue
+            }
+
+            if best == nil || AppUpdater.compareVersions(normVer, best!.version) > 0 {
+                best = ProxyBridgeReleaseInfo(
+                    version: normVer,
+                    tagName: tagName,
+                    htmlURL: sanitizeReleaseURL(item["html_url"] as? String),
+                    releaseDate: (item["published_at"] as? String) ?? "",
+                    note: ""
+                )
+            }
+        }
+        return best
+    }
+
+    static func evaluateRelease(
+        installedVersion: String?,
+        remote: ProxyBridgeReleaseInfo,
+        macOSMajorVersion: Int = ProcessInfo.processInfo.operatingSystemVersion.majorVersion
+    ) -> ProxyBridgeCheckResult {
+        guard let normRemote = AppUpdater.parseValidVersion(remote.version) else {
+            return .failed("无法解析 ProxyBridge 远端版本号")
+        }
+        let sanitizedRemote = ProxyBridgeReleaseInfo(
+            version: normRemote,
+            tagName: remote.tagName,
+            htmlURL: sanitizeReleaseURL(remote.htmlURL),
+            releaseDate: remote.releaseDate,
+            note: remote.note
+        )
+        let normInstalled = installedVersion.flatMap { AppUpdater.parseValidVersion($0) }
+
+        // macOS 13/14 兼容护栏：ProxyBridge macOS v4.4.0+ 要求 macOS 15+，不再支持 Ventura/Sonoma
+        if macOSMajorVersion < 15 && AppUpdater.compareVersions(normRemote, macOS15RequiredVersion) >= 0 {
+            if let local = normInstalled, AppUpdater.compareVersions(local, macOSLegacyMaxVersion) < 0 {
+                let capped = ProxyBridgeReleaseInfo(
+                    version: macOSLegacyMaxVersion,
+                    tagName: "v\(macOSLegacyMaxVersion)_Macos",
+                    htmlURL: macOSLegacyReleaseURL,
+                    releaseDate: "",
+                    note: "当前系统最高支持 v\(macOSLegacyMaxVersion)，v\(normRemote) 需 macOS 15+"
+                )
+                return .available(capped)
+            }
+            return .osUnsupported(latestVersion: normRemote, minOSLabel: "macOS 15+")
+        }
+
+        if let local = normInstalled, AppUpdater.compareVersions(normRemote, local) <= 0 {
+            return .upToDate
+        }
+
+        if AppUpdater.majorVersion(normRemote) > maxSupportedMajorVersion {
+            return .majorVersionNotice(sanitizedRemote)
+        }
+
+        return .available(sanitizedRemote)
+    }
+
+    static func checkForUpdates(
+        installedVersion: String?,
+        proxyURL: String,
+        proxyOnline: Bool
+    ) async -> ProxyBridgeCheckResult {
+        var primaryError = ""
+        do {
+            let data = try await AppUpdater.fetchDataWithProxyFallback(
+                urlString: manifestURL,
+                acceptHeader: "application/json",
+                urlValidator: { ProxyBridgeUpdater.isTrustedManifestURL($0) },
+                proxyURL: proxyURL,
+                proxyOnline: proxyOnline,
+                timeout: 12
+            )
+            if let parsed = parseManifest(data: data) {
+                return evaluateRelease(installedVersion: installedVersion, remote: parsed)
+            }
+            primaryError = "无法解析 ProxyBridge 官方版本清单"
+        } catch is CancellationError {
+            return .failed("已取消检查更新")
+        } catch {
+            primaryError = error.localizedDescription
+        }
+
+        do {
+            try Task.checkCancellation()
+            let ghData = try await AppUpdater.fetchDataWithProxyFallback(
+                urlString: githubReleasesAPIURL,
+                acceptHeader: "application/vnd.github+json",
+                urlValidator: { AppUpdater.isTrustedGitHubURL($0) },
+                proxyURL: proxyURL,
+                proxyOnline: proxyOnline,
+                timeout: 15
+            )
+            if let parsed = parseGitHubReleases(data: ghData) {
+                return evaluateRelease(installedVersion: installedVersion, remote: parsed)
+            }
+            return .failed("未找到 ProxyBridge macOS 正式版")
+        } catch is CancellationError {
+            return .failed("已取消检查更新")
+        } catch {
+            let msg = error.localizedDescription.isEmpty ? primaryError : error.localizedDescription
+            return .failed(msg.isEmpty ? "检查 ProxyBridge 更新失败" : msg)
+        }
     }
 }

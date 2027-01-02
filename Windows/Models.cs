@@ -82,6 +82,16 @@ namespace ProxyLauncher
         Error
     }
 
+    public enum ProxyBridgeUpdateStateKind
+    {
+        Idle,
+        Checking,
+        UpToDate,
+        Available,
+        MajorVersionNotice,
+        Error
+    }
+
     public static class EnumHelpers
     {
         public static string ToConfigString(ChromiumFlagMode mode)
@@ -253,6 +263,7 @@ namespace ProxyLauncher
         public bool AutoCheckUpdates { get; set; }
         public string SkippedUpdateVersion { get; set; }
         public double LastUpdateCheckAt { get; set; }
+        public double LastProxyBridgeUpdateCheckAt { get; set; }
 
         public ProxyConfig()
         {
@@ -281,6 +292,7 @@ namespace ProxyLauncher
             AutoCheckUpdates = true;
             SkippedUpdateVersion = "";
             LastUpdateCheckAt = 0;
+            LastProxyBridgeUpdateCheckAt = 0;
         }
 
         public ProxyConfig Clone()
@@ -323,6 +335,7 @@ namespace ProxyLauncher
             copy.AutoCheckUpdates = AutoCheckUpdates;
             copy.SkippedUpdateVersion = SkippedUpdateVersion ?? "";
             copy.LastUpdateCheckAt = LastUpdateCheckAt;
+            copy.LastProxyBridgeUpdateCheckAt = LastProxyBridgeUpdateCheckAt;
             return copy;
         }
     }
@@ -634,6 +647,67 @@ namespace ProxyLauncher
         }
     }
 
+    public sealed class ProxyBridgeReleaseInfo
+    {
+        public string Version { get; set; }
+        public string TagName { get; set; }
+        public string HtmlUrl { get; set; }
+        public string ReleaseDate { get; set; }
+        public string Note { get; set; }
+    }
+
+    public sealed class ProxyBridgeUpdateState
+    {
+        public ProxyBridgeUpdateStateKind Kind { get; private set; }
+        public ProxyBridgeReleaseInfo Release { get; private set; }
+        public string Message { get; private set; }
+
+        private ProxyBridgeUpdateState(
+            ProxyBridgeUpdateStateKind kind,
+            ProxyBridgeReleaseInfo release,
+            string message)
+        {
+            Kind = kind;
+            Release = release;
+            Message = message ?? "";
+        }
+
+        public static ProxyBridgeUpdateState Idle()
+        {
+            return new ProxyBridgeUpdateState(ProxyBridgeUpdateStateKind.Idle, null, "");
+        }
+
+        public static ProxyBridgeUpdateState Checking(ProxyBridgeReleaseInfo prevRelease)
+        {
+            return new ProxyBridgeUpdateState(ProxyBridgeUpdateStateKind.Checking, prevRelease, "正在检查 ProxyBridge 最新版本...");
+        }
+
+        public static ProxyBridgeUpdateState UpToDate()
+        {
+            return new ProxyBridgeUpdateState(ProxyBridgeUpdateStateKind.UpToDate, null, "当前已是最新版本");
+        }
+
+        public static ProxyBridgeUpdateState Available(ProxyBridgeReleaseInfo release)
+        {
+            return new ProxyBridgeUpdateState(ProxyBridgeUpdateStateKind.Available, release, "");
+        }
+
+        public static ProxyBridgeUpdateState MajorVersionNotice(ProxyBridgeReleaseInfo release)
+        {
+            return new ProxyBridgeUpdateState(ProxyBridgeUpdateStateKind.MajorVersionNotice, release, "");
+        }
+
+        public static ProxyBridgeUpdateState Error(string message, ProxyBridgeReleaseInfo prevRelease)
+        {
+            return new ProxyBridgeUpdateState(ProxyBridgeUpdateStateKind.Error, prevRelease, message ?? "检查更新失败");
+        }
+
+        public bool IsBusy
+        {
+            get { return Kind == ProxyBridgeUpdateStateKind.Checking; }
+        }
+    }
+
     public static class JsonWriter
     {
         public static string SerializePretty(object value)
@@ -935,6 +1009,7 @@ namespace ProxyLauncher
             root["customAppPaths"] = cfg.CustomAppPaths;
             root["injectAgyGatewayProxy"] = cfg.InjectAgyGatewayProxy;
             root["autoResumeAfterTun"] = cfg.AutoResumeAfterTun;
+            root["lastProxyBridgeUpdateCheckAt"] = cfg.LastProxyBridgeUpdateCheckAt;
             root["lastUpdateCheckAt"] = cfg.LastUpdateCheckAt;
             root["managedAppPaths"] = cfg.ManagedAppPaths;
             root["managedAppsInitialized"] = cfg.ManagedAppsInitialized;
@@ -977,6 +1052,7 @@ namespace ProxyLauncher
             cfg.ManagedAppsInitialized = ReadBool(root, "managedAppsInitialized", false);
             cfg.SkippedUpdateVersion = ReadString(root, "skippedUpdateVersion", "");
             cfg.LastUpdateCheckAt = ReadDouble(root, "lastUpdateCheckAt", 0);
+            cfg.LastProxyBridgeUpdateCheckAt = ReadDouble(root, "lastProxyBridgeUpdateCheckAt", 0);
 
             object perAppObj;
             if (root.TryGetValue("perAppConfigs", out perAppObj))

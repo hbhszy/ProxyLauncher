@@ -877,6 +877,17 @@ namespace ProxyLauncher
                 root.Children.Add(dPb);
             }
 
+            // ProxyBridge Outdated Warning Banner (only below minimum compatible version, dismissible per session)
+            if (_vm.ShowProxyBridgeOutdatedBanner)
+            {
+                UIElement pbOutdatedBanner = BuildProxyBridgeOutdatedBanner();
+                DockPanel.SetDock(pbOutdatedBanner, Dock.Top);
+                root.Children.Add(pbOutdatedBanner);
+                Border dPbOld = UIFactory.Divider(_palette);
+                DockPanel.SetDock(dPbOld, Dock.Top);
+                root.Children.Add(dPbOld);
+            }
+
             // Admin Elevation Banner (Windows-specific: WinDivert needs Admin)
             if (_vm.IsProxyBridgeInstalled && _vm.Config.ProxyBridgeEnabled && !_vm.IsAdmin)
             {
@@ -1306,6 +1317,58 @@ namespace ProxyLauncher
             left.Children.Add(new TextBlock
             {
                 Text = "未装 ProxyBridge（仅环境变量模式）",
+                FontFamily = UIFactory.UiFont,
+                FontSize = 11,
+                Foreground = _palette.PrimaryText,
+                VerticalAlignment = VerticalAlignment.Center,
+                TextTrimming = TextTrimming.CharacterEllipsis
+            });
+            dp.Children.Add(left);
+
+            banner.Child = dp;
+            return banner;
+        }
+
+        private UIElement BuildProxyBridgeOutdatedBanner()
+        {
+            Border banner = new Border
+            {
+                Background = _palette.WarnBannerBg,
+                Padding = new Thickness(12, 6, 8, 6)
+            };
+            DockPanel dp = new DockPanel { LastChildFill = true };
+
+            StackPanel actions = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            Border dlBtn = UIFactory.CreateTextButton(
+                "前往下载",
+                _palette,
+                delegate() { _vm.OpenProxyBridgeDownloadPage(); },
+                11, true, false, false, "打开 ProxyBridge 官方 Releases 页面下载新版");
+            dlBtn.Margin = new Thickness(6, 0, 4, 0);
+            actions.Children.Add(dlBtn);
+
+            Border closeBtn = UIFactory.CreateTextButton(
+                "×",
+                _palette,
+                delegate() { _vm.DismissProxyBridgeOutdatedBanner(); },
+                11, false, false, false, "本次隐藏提示");
+            actions.Children.Add(closeBtn);
+
+            DockPanel.SetDock(actions, Dock.Right);
+            dp.Children.Add(actions);
+
+            StackPanel left = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            UIElement warn = UIFactory.WarningGlyph(12, _palette.Orange);
+            FrameworkElement warnFe = warn as FrameworkElement;
+            if (warnFe != null) warnFe.Margin = new Thickness(0, 0, 6, 0);
+            left.Children.Add(warn);
+            left.Children.Add(new TextBlock
+            {
+                Text = string.Format("ProxyBridge v{0} 过旧（需 v{1}+）", _vm.ProxyBridgeVersion, ProxyBridgeUpdater.MinSupportedVersion),
                 FontFamily = UIFactory.UiFont,
                 FontSize = 11,
                 Foreground = _palette.PrimaryText,
@@ -2050,6 +2113,10 @@ namespace ProxyLauncher
         private readonly TextBlock _updateStatusText;
         private readonly Border _updateProgressHost;
         private readonly StackPanel _updateButtonsPanel;
+        private readonly StackPanel _pbUpdateSection;
+        private readonly TextBlock _pbVersionLabel;
+        private readonly TextBlock _pbUpdateStatusText;
+        private readonly StackPanel _pbUpdateButtonsPanel;
         private ProxyBridgeProxyType _pbProxyType;
         private bool _pbEnableDNS;
         private bool _autoResumeAfterTun;
@@ -2498,6 +2565,53 @@ namespace ProxyLauncher
             };
             updStack.Children.Add(_updateButtonsPanel);
 
+            // ProxyBridge Engine Version & Update Sub-section (inside the same Software Updates card)
+            _pbUpdateSection = new StackPanel
+            {
+                Orientation = Orientation.Vertical,
+                Margin = new Thickness(0, 8, 0, 0)
+            };
+            Border pbUpdDiv = UIFactory.Divider(pal);
+            pbUpdDiv.Margin = new Thickness(0, 0, 0, 8);
+            _pbUpdateSection.Children.Add(pbUpdDiv);
+
+            DockPanel pbUpdHeader = new DockPanel { Margin = new Thickness(0, 0, 0, 4) };
+            _pbVersionLabel = new TextBlock
+            {
+                FontFamily = UIFactory.MonoFont,
+                FontSize = 11,
+                Foreground = pal.SecondaryText,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            DockPanel.SetDock(_pbVersionLabel, Dock.Right);
+            pbUpdHeader.Children.Add(_pbVersionLabel);
+            pbUpdHeader.Children.Add(new TextBlock
+            {
+                Text = "ProxyBridge 引擎",
+                FontFamily = UIFactory.UiFont,
+                FontSize = 11.5,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = pal.PrimaryText,
+                VerticalAlignment = VerticalAlignment.Center
+            });
+            _pbUpdateSection.Children.Add(pbUpdHeader);
+
+            _pbUpdateStatusText = new TextBlock
+            {
+                FontFamily = UIFactory.UiFont,
+                FontSize = 11,
+                TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(0, 0, 0, 6)
+            };
+            _pbUpdateSection.Children.Add(_pbUpdateStatusText);
+
+            _pbUpdateButtonsPanel = new StackPanel
+            {
+                Orientation = Orientation.Horizontal
+            };
+            _pbUpdateSection.Children.Add(_pbUpdateButtonsPanel);
+            updStack.Children.Add(_pbUpdateSection);
+
             updCard.Child = updStack;
             body.Children.Add(updCard);
             RefreshUpdateUi();
@@ -2637,11 +2751,13 @@ namespace ProxyLauncher
             {
                 Border cancelBtn = UIFactory.CreateTextButton("取消下载", _palette, delegate() { _vm.CancelUpdateDownload(); }, 11, false, false, true, null);
                 _updateButtonsPanel.Children.Add(cancelBtn);
+                RefreshProxyBridgeUpdateUi();
                 return;
             }
 
             if (st.Kind == UpdateStateKind.Checking || st.Kind == UpdateStateKind.Verifying || st.Kind == UpdateStateKind.Installing)
             {
+                RefreshProxyBridgeUpdateUi();
                 return;
             }
 
@@ -2670,6 +2786,116 @@ namespace ProxyLauncher
                 delegate() { _vm.OpenUpdateReleaseNotes(); },
                 11, false, false, false, "在浏览器查看 GitHub Releases 更新日志");
             _updateButtonsPanel.Children.Add(notesBtn);
+
+            RefreshProxyBridgeUpdateUi();
+        }
+
+        private void RefreshProxyBridgeUpdateUi()
+        {
+            if (!_vm.IsProxyBridgeInstalled)
+            {
+                _pbUpdateSection.Visibility = Visibility.Collapsed;
+                return;
+            }
+            _pbUpdateSection.Visibility = Visibility.Visible;
+
+            string ver = _vm.ProxyBridgeVersion;
+            _pbVersionLabel.Text = string.IsNullOrEmpty(ver) ? "版本未知" : ("v" + ver);
+
+            ProxyBridgeUpdateState st = _vm.ProxyBridgeUpdateState ?? ProxyBridgeUpdateState.Idle();
+            ProxyBridgeReleaseInfo rel = st.Release;
+            _pbUpdateButtonsPanel.Children.Clear();
+            _pbUpdateButtonsPanel.Visibility = Visibility.Collapsed;
+
+            bool tooOld = _vm.IsProxyBridgeVersionTooOld;
+            bool showDownload = false;
+            bool isMajorNotice = false;
+
+            if (tooOld)
+            {
+                if (st.Kind == ProxyBridgeUpdateStateKind.Available && rel != null)
+                {
+                    _pbUpdateStatusText.Text = string.Format("当前版本过旧（需 v{0}+），建议升级至 v{1}", ProxyBridgeUpdater.MinSupportedVersion, rel.Version);
+                }
+                else
+                {
+                    _pbUpdateStatusText.Text = string.Format("当前版本过旧（需 v{0}+），部分分流规则可能失效", ProxyBridgeUpdater.MinSupportedVersion);
+                }
+                _pbUpdateStatusText.Foreground = _palette.Orange;
+                showDownload = true;
+            }
+            else
+            {
+                switch (st.Kind)
+                {
+                    case ProxyBridgeUpdateStateKind.Checking:
+                        _pbUpdateStatusText.Text = "正在检查 ProxyBridge 最新版本...";
+                        _pbUpdateStatusText.Foreground = _palette.SecondaryText;
+                        break;
+
+                    case ProxyBridgeUpdateStateKind.UpToDate:
+                        _pbUpdateStatusText.Text = "当前已是最新版本";
+                        _pbUpdateStatusText.Foreground = _palette.Green;
+                        break;
+
+                    case ProxyBridgeUpdateStateKind.Available:
+                        string noteSuffix = (rel != null && !string.IsNullOrEmpty(rel.Note)) ? ("（" + rel.Note + "）") : "";
+                        _pbUpdateStatusText.Text = string.Format("发现新版本 v{0}{1}", rel != null ? rel.Version : "", noteSuffix);
+                        _pbUpdateStatusText.Foreground = _palette.Accent;
+                        showDownload = true;
+                        break;
+
+                    case ProxyBridgeUpdateStateKind.MajorVersionNotice:
+                        _pbUpdateStatusText.Text = string.Format("上游有大版本 v{0}（请先确认兼容性）", rel != null ? rel.Version : "");
+                        _pbUpdateStatusText.Foreground = _palette.SecondaryText;
+                        showDownload = true;
+                        isMajorNotice = true;
+                        break;
+
+                    case ProxyBridgeUpdateStateKind.Error:
+                        _pbUpdateStatusText.Text = st.Message;
+                        _pbUpdateStatusText.Foreground = _palette.Orange;
+                        break;
+
+                    default:
+                        _pbUpdateStatusText.Text = "将随软件更新自动检测新版本";
+                        _pbUpdateStatusText.Foreground = _palette.SecondaryText;
+                        break;
+                }
+            }
+
+            if (showDownload)
+            {
+                _pbUpdateButtonsPanel.Visibility = Visibility.Visible;
+                _pbUpdateStatusText.Margin = new Thickness(0, 0, 0, 6);
+
+                Border dlBtn = UIFactory.CreateTextButton(
+                    isMajorNotice ? "查看说明" : "前往下载",
+                    _palette,
+                    delegate() { _vm.OpenProxyBridgeDownloadPage(); },
+                    11,
+                    !isMajorNotice,
+                    false,
+                    isMajorNotice,
+                    "在浏览器打开 ProxyBridge 官方 Releases 页面");
+                dlBtn.Margin = new Thickness(0, 0, 6, 0);
+                _pbUpdateButtonsPanel.Children.Add(dlBtn);
+
+                Border recheckBtn = UIFactory.CreateTextButton(
+                    "重新检测",
+                    _palette,
+                    delegate() { _vm.RecheckProxyBridgeInstallation(); },
+                    11,
+                    false,
+                    false,
+                    true,
+                    "升级完成后点击刷新本机 ProxyBridge 版本与引擎状态");
+                _pbUpdateButtonsPanel.Children.Add(recheckBtn);
+            }
+            else
+            {
+                _pbUpdateStatusText.Margin = new Thickness(0);
+            }
         }
 
         private void SaveOnly()

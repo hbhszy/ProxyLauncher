@@ -2816,23 +2816,61 @@ namespace ProxyLauncher
 
         public static string NormalizeVersion(string raw)
         {
-            if (string.IsNullOrWhiteSpace(raw)) return "0.0.0";
+            string normalized;
+            if (TryParseValidVersion(raw, out normalized))
+            {
+                return normalized;
+            }
+            return "0.0.0";
+        }
+
+        public static bool TryParseValidVersion(string raw, out string normalized)
+        {
+            normalized = "";
+            if (string.IsNullOrWhiteSpace(raw)) return false;
             string s = raw.Trim();
             if (s.StartsWith("v", StringComparison.OrdinalIgnoreCase))
             {
                 s = s.Substring(1);
             }
-            int dash = s.IndexOf('-');
-            if (dash > 0) s = s.Substring(0, dash);
-            int plus = s.IndexOf('+');
-            if (plus > 0) s = s.Substring(0, plus);
+            int sep = s.IndexOfAny(new char[] { '-', '+', '_' });
+            if (sep >= 0) s = s.Substring(0, sep);
+            s = s.Trim();
+            if (string.IsNullOrEmpty(s)) return false;
 
             string[] parts = s.Split('.');
+            if (parts.Length == 0) return false;
             int major = 0, minor = 0, patch = 0;
-            if (parts.Length > 0) int.TryParse(parts[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out major);
-            if (parts.Length > 1) int.TryParse(parts[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out minor);
-            if (parts.Length > 2) int.TryParse(parts[2], NumberStyles.Integer, CultureInfo.InvariantCulture, out patch);
-            return string.Format(CultureInfo.InvariantCulture, "{0}.{1}.{2}", major, minor, patch);
+            if (!int.TryParse(parts[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out major) || major < 0)
+            {
+                return false;
+            }
+            if (parts.Length > 1)
+            {
+                if (!int.TryParse(parts[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out minor) || minor < 0)
+                {
+                    return false;
+                }
+            }
+            if (parts.Length > 2)
+            {
+                if (!int.TryParse(parts[2], NumberStyles.Integer, CultureInfo.InvariantCulture, out patch) || patch < 0)
+                {
+                    return false;
+                }
+            }
+            if (major == 0 && minor == 0 && patch == 0)
+            {
+                return false;
+            }
+            normalized = string.Format(CultureInfo.InvariantCulture, "{0}.{1}.{2}", major, minor, patch);
+            return true;
+        }
+
+        public static int GetMajorVersion(string raw)
+        {
+            int[] parts = ParseVersionTriplet(raw);
+            return parts[0];
         }
 
         public static int CompareVersions(string left, string right)
@@ -2925,7 +2963,7 @@ namespace ProxyLauncher
             return statusCode == 301 || statusCode == 302 || statusCode == 303 || statusCode == 307 || statusCode == 308;
         }
 
-        private static async Task<HttpWebResponse> SendWithTrustedRedirectsAsync(
+        private static Task<HttpWebResponse> SendWithTrustedRedirectsAsync(
             string url,
             string acceptHeader,
             IWebProxy proxy,
@@ -2933,8 +2971,21 @@ namespace ProxyLauncher
             int readWriteTimeoutMs,
             CancellationToken ct)
         {
+            return SendWithTrustedRedirectsAsync(url, acceptHeader, IsTrustedGitHubUrl, proxy, timeoutMs, readWriteTimeoutMs, ct);
+        }
+
+        private static async Task<HttpWebResponse> SendWithTrustedRedirectsAsync(
+            string url,
+            string acceptHeader,
+            Func<string, bool> urlValidator,
+            IWebProxy proxy,
+            int timeoutMs,
+            int readWriteTimeoutMs,
+            CancellationToken ct)
+        {
+            Func<string, bool> validator = urlValidator ?? IsTrustedGitHubUrl;
             Uri currentUri;
-            if (!Uri.TryCreate(url, UriKind.Absolute, out currentUri) || !IsTrustedGitHubUrl(currentUri.AbsoluteUri))
+            if (!Uri.TryCreate(url, UriKind.Absolute, out currentUri) || !validator(currentUri.AbsoluteUri))
             {
                 throw new InvalidOperationException("更新请求地址无效或不受信任");
             }
@@ -2996,7 +3047,7 @@ namespace ProxyLauncher
                     {
                         throw new InvalidOperationException("更新服务器返回无效重定向地址");
                     }
-                    if (!IsTrustedGitHubUrl(nextUri.AbsoluteUri))
+                    if (!validator(nextUri.AbsoluteUri))
                     {
                         throw new InvalidOperationException("更新请求被重定向到不受信任的地址（" + nextUri.Host + "）");
                     }
@@ -3004,7 +3055,7 @@ namespace ProxyLauncher
                     continue;
                 }
 
-                if (httpResp.ResponseUri == null || !IsTrustedGitHubUrl(httpResp.ResponseUri.AbsoluteUri))
+                if (httpResp.ResponseUri == null || !validator(httpResp.ResponseUri.AbsoluteUri))
                 {
                     httpResp.Dispose();
                     throw new InvalidOperationException("更新请求最终地址不受信任");
@@ -3015,11 +3066,22 @@ namespace ProxyLauncher
             throw new InvalidOperationException("更新请求重定向次数过多");
         }
 
-        private static async Task<string> FetchStringAsync(string url, IWebProxy proxy, int timeoutMs, CancellationToken ct)
+        private static Task<string> FetchStringAsync(string url, IWebProxy proxy, int timeoutMs, CancellationToken ct)
+        {
+            return FetchStringAsync(url, "application/vnd.github+json", IsTrustedGitHubUrl, proxy, timeoutMs, ct);
+        }
+
+        private static async Task<string> FetchStringAsync(
+            string url,
+            string acceptHeader,
+            Func<string, bool> urlValidator,
+            IWebProxy proxy,
+            int timeoutMs,
+            CancellationToken ct)
         {
             try
             {
-                using (HttpWebResponse resp = await SendWithTrustedRedirectsAsync(url, "application/vnd.github+json", proxy, timeoutMs, timeoutMs, ct))
+                using (HttpWebResponse resp = await SendWithTrustedRedirectsAsync(url, acceptHeader, urlValidator, proxy, timeoutMs, timeoutMs, ct))
                 using (Stream stream = resp.GetResponseStream())
                 using (StreamReader reader = new StreamReader(stream, Encoding.UTF8))
                 {
@@ -3048,6 +3110,21 @@ namespace ProxyLauncher
                 }
                 throw new InvalidOperationException(ex.Message);
             }
+        }
+
+        internal static Task<string> FetchStringWithProxyFallbackAsync(
+            string url,
+            string acceptHeader,
+            Func<string, bool> urlValidator,
+            string proxyUrl,
+            bool proxyOnline,
+            int timeoutMs,
+            CancellationToken ct)
+        {
+            return ExecuteWithProxyFallbackAsync(proxyUrl, proxyOnline, ct, delegate(IWebProxy proxy)
+            {
+                return FetchStringAsync(url, acceptHeader, urlValidator, proxy, timeoutMs, ct);
+            });
         }
 
         public static async Task<UpdateCheckResult> CheckForUpdatesAsync(
@@ -3699,6 +3776,332 @@ namespace ProxyLauncher
                 try { return Convert.ToInt64(v, CultureInfo.InvariantCulture); } catch { }
             }
             return 0;
+        }
+    }
+
+    public enum ProxyBridgeCheckStatus
+    {
+        UpToDate,
+        Available,
+        MajorVersionNotice,
+        Failed
+    }
+
+    public sealed class ProxyBridgeCheckResult
+    {
+        public ProxyBridgeCheckStatus Status { get; private set; }
+        public ProxyBridgeReleaseInfo Release { get; private set; }
+        public string ErrorMessage { get; private set; }
+
+        private ProxyBridgeCheckResult(ProxyBridgeCheckStatus status, ProxyBridgeReleaseInfo release, string err)
+        {
+            Status = status;
+            Release = release;
+            ErrorMessage = err ?? "";
+        }
+
+        public static ProxyBridgeCheckResult UpToDate()
+        {
+            return new ProxyBridgeCheckResult(ProxyBridgeCheckStatus.UpToDate, null, "");
+        }
+
+        public static ProxyBridgeCheckResult Available(ProxyBridgeReleaseInfo release)
+        {
+            return new ProxyBridgeCheckResult(ProxyBridgeCheckStatus.Available, release, "");
+        }
+
+        public static ProxyBridgeCheckResult MajorVersionNotice(ProxyBridgeReleaseInfo release)
+        {
+            return new ProxyBridgeCheckResult(ProxyBridgeCheckStatus.MajorVersionNotice, release, "");
+        }
+
+        public static ProxyBridgeCheckResult Failed(string err)
+        {
+            return new ProxyBridgeCheckResult(ProxyBridgeCheckStatus.Failed, null, err);
+        }
+    }
+
+    public static class ProxyBridgeUpdater
+    {
+        public const string ManifestUrl = "https://download.interceptsuite.com/proxybridge.json";
+        public const string GitHubReleasesApiUrl = "https://api.github.com/repos/InterceptSuite/ProxyBridge/releases?per_page=15";
+        public const string ReleasesPageUrl = "https://github.com/InterceptSuite/ProxyBridge/releases";
+        public const string MinSupportedVersion = "4.0.0";
+        public const int MaxSupportedMajorVersion = 4;
+
+        public static bool IsTrustedManifestUrl(string url)
+        {
+            Uri uri;
+            if (!Uri.TryCreate(url, UriKind.Absolute, out uri)) return false;
+            if (!string.Equals(uri.Scheme, "https", StringComparison.OrdinalIgnoreCase)) return false;
+            string host = (uri.Host ?? "").ToLowerInvariant();
+            return host == "download.interceptsuite.com" || AppUpdater.IsTrustedGitHubUrl(url);
+        }
+
+        public static bool IsTrustedReleaseUrl(string url)
+        {
+            Uri uri;
+            if (!Uri.TryCreate(url, UriKind.Absolute, out uri)) return false;
+            if (!string.Equals(uri.Scheme, "https", StringComparison.OrdinalIgnoreCase)) return false;
+            string host = (uri.Host ?? "").ToLowerInvariant();
+            if (host != "github.com") return false;
+            string path = uri.AbsolutePath ?? "";
+            return path.StartsWith("/InterceptSuite/ProxyBridge/", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(path, "/InterceptSuite/ProxyBridge", StringComparison.OrdinalIgnoreCase);
+        }
+
+        public static string SanitizeReleaseUrl(string rawUrl)
+        {
+            if (!string.IsNullOrWhiteSpace(rawUrl) && IsTrustedReleaseUrl(rawUrl.Trim()))
+            {
+                return rawUrl.Trim();
+            }
+            return ReleasesPageUrl;
+        }
+
+        public static bool IsVersionTooOld(string installedVersion)
+        {
+            string norm;
+            if (!AppUpdater.TryParseValidVersion(installedVersion, out norm))
+            {
+                return false;
+            }
+            return AppUpdater.CompareVersions(norm, MinSupportedVersion) < 0;
+        }
+
+        public static bool ParseManifestJson(string json, out ProxyBridgeReleaseInfo release)
+        {
+            release = null;
+            if (string.IsNullOrWhiteSpace(json)) return false;
+            try
+            {
+                JavaScriptSerializer ser = new JavaScriptSerializer();
+                ser.MaxJsonLength = 2 * 1024 * 1024;
+                Dictionary<string, object> root = ser.DeserializeObject(json) as Dictionary<string, object>;
+                if (root == null) return false;
+
+                object winObj;
+                if (!root.TryGetValue("windows", out winObj)) return false;
+                Dictionary<string, object> win = winObj as Dictionary<string, object>;
+                if (win == null) return false;
+
+                string rawVer = ReadString(win, "version");
+                string normVer;
+                if (!AppUpdater.TryParseValidVersion(rawVer, out normVer)) return false;
+
+                string notesUrl = SanitizeReleaseUrl(ReadString(win, "release_notes"));
+                string relDate = ReadString(win, "release_date");
+
+                ProxyBridgeReleaseInfo info = new ProxyBridgeReleaseInfo();
+                info.Version = normVer;
+                info.TagName = "v" + normVer + "_Windows";
+                info.HtmlUrl = notesUrl;
+                info.ReleaseDate = relDate;
+                info.Note = "";
+                release = info;
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        public static bool ParseGitHubReleasesJson(string json, out ProxyBridgeReleaseInfo release)
+        {
+            release = null;
+            if (string.IsNullOrWhiteSpace(json)) return false;
+            try
+            {
+                JavaScriptSerializer ser = new JavaScriptSerializer();
+                ser.MaxJsonLength = 4 * 1024 * 1024;
+                object[] items = ser.DeserializeObject(json) as object[];
+                if (items == null || items.Length == 0) return false;
+
+                ProxyBridgeReleaseInfo best = null;
+                for (int i = 0; i < items.Length; i++)
+                {
+                    Dictionary<string, object> rel = items[i] as Dictionary<string, object>;
+                    if (rel == null) continue;
+                    if (ReadBool(rel, "draft") || ReadBool(rel, "prerelease")) continue;
+
+                    string tagName = ReadString(rel, "tag_name");
+                    bool isWindows = tagName.EndsWith("_windows", StringComparison.OrdinalIgnoreCase);
+
+                    if (!isWindows)
+                    {
+                        // Check asset names only if tag does not explicitly target another OS
+                        bool otherOsTag = tagName.EndsWith("_macos", StringComparison.OrdinalIgnoreCase)
+                            || tagName.EndsWith("_linux", StringComparison.OrdinalIgnoreCase)
+                            || tagName.EndsWith("_android", StringComparison.OrdinalIgnoreCase)
+                            || tagName.EndsWith("_ios", StringComparison.OrdinalIgnoreCase);
+                        if (!otherOsTag)
+                        {
+                            object assetsObj;
+                            if (rel.TryGetValue("assets", out assetsObj))
+                            {
+                                object[] assets = assetsObj as object[];
+                                if (assets != null)
+                                {
+                                    for (int a = 0; a < assets.Length; a++)
+                                    {
+                                        Dictionary<string, object> asset = assets[a] as Dictionary<string, object>;
+                                        string name = ReadString(asset, "name");
+                                        if (name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)
+                                            || name.EndsWith(".msi", StringComparison.OrdinalIgnoreCase))
+                                        {
+                                            isWindows = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if (!isWindows) continue;
+
+                    string normVer;
+                    if (!AppUpdater.TryParseValidVersion(tagName, out normVer)) continue;
+
+                    if (best == null || AppUpdater.CompareVersions(normVer, best.Version) > 0)
+                    {
+                        ProxyBridgeReleaseInfo cand = new ProxyBridgeReleaseInfo();
+                        cand.Version = normVer;
+                        cand.TagName = tagName;
+                        cand.HtmlUrl = SanitizeReleaseUrl(ReadString(rel, "html_url"));
+                        cand.ReleaseDate = ReadString(rel, "published_at");
+                        cand.Note = "";
+                        best = cand;
+                    }
+                }
+
+                if (best != null)
+                {
+                    release = best;
+                    return true;
+                }
+                return false;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        public static ProxyBridgeCheckResult EvaluateRelease(string installedVersion, ProxyBridgeReleaseInfo remote)
+        {
+            if (remote == null)
+            {
+                return ProxyBridgeCheckResult.Failed("未找到有效的 ProxyBridge 发行版信息");
+            }
+
+            string normRemote;
+            if (!AppUpdater.TryParseValidVersion(remote.Version, out normRemote))
+            {
+                return ProxyBridgeCheckResult.Failed("无法解析 ProxyBridge 远端版本号");
+            }
+            remote.Version = normRemote;
+            remote.HtmlUrl = SanitizeReleaseUrl(remote.HtmlUrl);
+
+            string normInstalled;
+            bool hasInstalled = AppUpdater.TryParseValidVersion(installedVersion, out normInstalled);
+            if (hasInstalled && AppUpdater.CompareVersions(normRemote, normInstalled) <= 0)
+            {
+                return ProxyBridgeCheckResult.UpToDate();
+            }
+
+            int remoteMajor = AppUpdater.GetMajorVersion(normRemote);
+            if (remoteMajor > MaxSupportedMajorVersion)
+            {
+                return ProxyBridgeCheckResult.MajorVersionNotice(remote);
+            }
+
+            return ProxyBridgeCheckResult.Available(remote);
+        }
+
+        public static async Task<ProxyBridgeCheckResult> CheckForUpdatesAsync(
+            string installedVersion,
+            string proxyUrl,
+            bool proxyOnline,
+            CancellationToken ct)
+        {
+            string primaryError = "";
+            try
+            {
+                string manifestJson = await AppUpdater.FetchStringWithProxyFallbackAsync(
+                    ManifestUrl,
+                    "application/json",
+                    IsTrustedManifestUrl,
+                    proxyUrl,
+                    proxyOnline,
+                    12000,
+                    ct);
+
+                ProxyBridgeReleaseInfo fromManifest;
+                if (ParseManifestJson(manifestJson, out fromManifest))
+                {
+                    return EvaluateRelease(installedVersion, fromManifest);
+                }
+                primaryError = "无法解析 ProxyBridge 官方版本清单";
+            }
+            catch (OperationCanceledException)
+            {
+                return ProxyBridgeCheckResult.Failed("已取消检查更新");
+            }
+            catch (Exception ex)
+            {
+                primaryError = ex.Message;
+            }
+
+            try
+            {
+                ct.ThrowIfCancellationRequested();
+                string ghJson = await AppUpdater.FetchStringWithProxyFallbackAsync(
+                    GitHubReleasesApiUrl,
+                    "application/vnd.github+json",
+                    AppUpdater.IsTrustedGitHubUrl,
+                    proxyUrl,
+                    proxyOnline,
+                    15000,
+                    ct);
+
+                ProxyBridgeReleaseInfo fromGh;
+                if (ParseGitHubReleasesJson(ghJson, out fromGh))
+                {
+                    return EvaluateRelease(installedVersion, fromGh);
+                }
+                return ProxyBridgeCheckResult.Failed("未找到 ProxyBridge Windows 正式版");
+            }
+            catch (OperationCanceledException)
+            {
+                return ProxyBridgeCheckResult.Failed("已取消检查更新");
+            }
+            catch (Exception ex)
+            {
+                string msg = !string.IsNullOrEmpty(ex.Message) ? ex.Message : primaryError;
+                return ProxyBridgeCheckResult.Failed(string.IsNullOrEmpty(msg) ? "检查 ProxyBridge 更新失败" : msg);
+            }
+        }
+
+        private static string ReadString(Dictionary<string, object> dict, string key)
+        {
+            object v;
+            if (dict != null && dict.TryGetValue(key, out v) && v != null)
+            {
+                return v.ToString();
+            }
+            return "";
+        }
+
+        private static bool ReadBool(Dictionary<string, object> dict, string key)
+        {
+            object v;
+            if (dict != null && dict.TryGetValue(key, out v) && v is bool)
+            {
+                return (bool)v;
+            }
+            return false;
         }
     }
 }

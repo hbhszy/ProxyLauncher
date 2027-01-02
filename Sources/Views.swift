@@ -31,6 +31,7 @@ struct PopoverRootView: View {
         .onChange(of: vm.pbState) { _ in vm.notifyPreferredSize() }
         .onChange(of: vm.activeTunAdapterName) { _ in vm.notifyPreferredSize() }
         .onChange(of: vm.isProxyBridgeBannerDismissed) { _ in vm.notifyPreferredSize() }
+        .onChange(of: vm.showProxyBridgeOutdatedBanner) { _ in vm.notifyPreferredSize() }
         .onChange(of: vm.showUpdateBanner) { _ in vm.notifyPreferredSize() }
         .onChange(of: vm.pendingAlert?.id) { _ in vm.notifyPreferredSize() }
         .onAppear { vm.notifyPreferredSize() }
@@ -110,6 +111,38 @@ private struct MinimalHomeView: View {
                 .padding(.horizontal, 12)
                 .padding(.vertical, 6)
                 .background(Color.primary.opacity(0.04))
+                Divider()
+            }
+
+            if vm.showProxyBridgeOutdatedBanner {
+                HStack(spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 11))
+                        .foregroundColor(.orange)
+                    Text("ProxyBridge v\(vm.proxyBridgeVersion ?? "") 过旧（需 v\(ProxyBridgeUpdater.minSupportedVersion)+）")
+                        .font(.system(size: 11))
+                        .foregroundColor(.primary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    Spacer(minLength: 0)
+                    Button("前往下载") {
+                        vm.openProxyBridgeDownloadPage()
+                    }
+                    .controlSize(.mini)
+                    .buttonStyle(.borderedProminent)
+                    Button {
+                        vm.dismissProxyBridgeOutdatedBanner()
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundColor(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .help("本次隐藏提示")
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(Color.orange.opacity(0.08))
                 Divider()
             }
 
@@ -1531,6 +1564,13 @@ private struct SoftwareUpdateSectionView: View {
             }
 
             actionButtons
+
+            if vm.isProxyBridgeInstalled {
+                Divider()
+                    .padding(.top, 2)
+
+                proxyBridgeUpdateSection
+            }
         }
         .padding(10)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -1625,6 +1665,118 @@ private struct SoftwareUpdateSectionView: View {
                 .buttonStyle(.borderless)
 
                 Spacer()
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var proxyBridgeUpdateSection: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text("ProxyBridge 引擎")
+                    .font(.system(size: 11.5, weight: .semibold))
+                Spacer()
+                Text(vm.proxyBridgeVersion.map { "v\($0)" } ?? "版本未知")
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundColor(.secondary)
+            }
+
+            proxyBridgeStatusView
+
+            if shouldShowProxyBridgeActionButtons {
+                HStack(spacing: 6) {
+                    if isMajorNoticeOnly {
+                        Button("查看说明") {
+                            vm.openProxyBridgeDownloadPage()
+                        }
+                        .controlSize(.small)
+                        .buttonStyle(.bordered)
+                    } else {
+                        Button("前往下载") {
+                            vm.openProxyBridgeDownloadPage()
+                        }
+                        .controlSize(.small)
+                        .buttonStyle(.borderedProminent)
+                    }
+
+                    Button("重新检测") {
+                        vm.recheckProxyBridgeInstallation()
+                    }
+                    .controlSize(.small)
+                    .buttonStyle(.bordered)
+
+                    Spacer()
+                }
+            }
+        }
+    }
+
+    private var isMajorNoticeOnly: Bool {
+        if vm.isProxyBridgeVersionTooOld { return false }
+        if case .majorVersionNotice = vm.proxyBridgeUpdateState { return true }
+        return false
+    }
+
+    private var shouldShowProxyBridgeActionButtons: Bool {
+        if vm.isProxyBridgeVersionTooOld { return true }
+        switch vm.proxyBridgeUpdateState {
+        case .available, .majorVersionNotice:
+            return true
+        case .idle, .checking, .upToDate, .osUnsupported, .error:
+            return false
+        }
+    }
+
+    @ViewBuilder
+    private var proxyBridgeStatusView: some View {
+        if vm.isProxyBridgeVersionTooOld {
+            if case let .available(rel) = vm.proxyBridgeUpdateState {
+                let suffix = rel.note.isEmpty ? "" : "（\(rel.note)）"
+                Text("当前版本过旧（需 v\(ProxyBridgeUpdater.minSupportedVersion)+），建议升级至 v\(rel.version)\(suffix)")
+                    .font(.system(size: 11))
+                    .foregroundColor(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else {
+                Text("当前版本过旧（需 v\(ProxyBridgeUpdater.minSupportedVersion)+），部分分流规则可能失效")
+                    .font(.system(size: 11))
+                    .foregroundColor(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        } else {
+            switch vm.proxyBridgeUpdateState {
+            case .idle:
+                Text("将随软件更新自动检测新版本")
+                    .font(.system(size: 11))
+                    .foregroundColor(.secondary)
+            case .checking:
+                Text("正在检查 ProxyBridge 最新版本...")
+                    .font(.system(size: 11))
+                    .foregroundColor(.secondary)
+            case .upToDate:
+                Text("当前已是最新版本")
+                    .font(.system(size: 11))
+                    .foregroundColor(.green)
+            case let .available(rel):
+                let suffix = rel.note.isEmpty ? "" : "（\(rel.note)）"
+                Text("发现新版本 v\(rel.version)\(suffix)")
+                    .font(.system(size: 11))
+                    .foregroundColor(.accentColor)
+                    .fixedSize(horizontal: false, vertical: true)
+            case let .majorVersionNotice(rel):
+                Text("上游有大版本 v\(rel.version)（请先确认兼容性）")
+                    .font(.system(size: 11))
+                    .foregroundColor(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            case let .osUnsupported(latest, minOS):
+                Text("已是当前系统最高支持版（v\(latest) 需 \(minOS)）")
+                    .font(.system(size: 11))
+                    .foregroundColor(.green)
+                    .fixedSize(horizontal: false, vertical: true)
+            case let .error(msg, _):
+                Text(msg)
+                    .font(.system(size: 11))
+                    .foregroundColor(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
     }

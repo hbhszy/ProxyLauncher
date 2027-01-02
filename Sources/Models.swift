@@ -149,6 +149,7 @@ struct ProxyConfig: Codable, Equatable {
     var autoCheckUpdates: Bool = true
     var skippedUpdateVersion: String = ""
     var lastUpdateCheckAt: TimeInterval = 0
+    var lastProxyBridgeUpdateCheckAt: TimeInterval = 0
 
     static let defaultConfig = ProxyConfig()
 
@@ -174,7 +175,8 @@ struct ProxyConfig: Codable, Equatable {
         managedAppsInitialized: Bool = false,
         autoCheckUpdates: Bool = true,
         skippedUpdateVersion: String = "",
-        lastUpdateCheckAt: TimeInterval = 0
+        lastUpdateCheckAt: TimeInterval = 0,
+        lastProxyBridgeUpdateCheckAt: TimeInterval = 0
     ) {
         self.proxyURL = proxyURL
         self.noProxy = noProxy
@@ -198,6 +200,7 @@ struct ProxyConfig: Codable, Equatable {
         self.autoCheckUpdates = autoCheckUpdates
         self.skippedUpdateVersion = skippedUpdateVersion
         self.lastUpdateCheckAt = lastUpdateCheckAt
+        self.lastProxyBridgeUpdateCheckAt = lastProxyBridgeUpdateCheckAt
     }
 
     init(from decoder: Decoder) throws {
@@ -224,6 +227,7 @@ struct ProxyConfig: Codable, Equatable {
         autoCheckUpdates = try c.decodeIfPresent(Bool.self, forKey: .autoCheckUpdates) ?? true
         skippedUpdateVersion = try c.decodeIfPresent(String.self, forKey: .skippedUpdateVersion) ?? ""
         lastUpdateCheckAt = try c.decodeIfPresent(TimeInterval.self, forKey: .lastUpdateCheckAt) ?? 0
+        lastProxyBridgeUpdateCheckAt = try c.decodeIfPresent(TimeInterval.self, forKey: .lastProxyBridgeUpdateCheckAt) ?? 0
     }
 }
 
@@ -333,6 +337,39 @@ enum UpdateState: Equatable {
         case .idle, .upToDate, .available, .error:
             return false
         }
+    }
+}
+
+struct ProxyBridgeReleaseInfo: Equatable, Sendable {
+    let version: String
+    let tagName: String
+    let htmlURL: String
+    let releaseDate: String
+    let note: String
+}
+
+enum ProxyBridgeUpdateState: Equatable {
+    case idle
+    case checking(previousRelease: ProxyBridgeReleaseInfo?)
+    case upToDate
+    case available(ProxyBridgeReleaseInfo)
+    case majorVersionNotice(ProxyBridgeReleaseInfo)
+    case osUnsupported(latestVersion: String, minOSLabel: String)
+    case error(message: String, previousRelease: ProxyBridgeReleaseInfo?)
+
+    var release: ProxyBridgeReleaseInfo? {
+        switch self {
+        case let .checking(prev): return prev
+        case let .available(rel): return rel
+        case let .majorVersionNotice(rel): return rel
+        case let .error(_, prev): return prev
+        case .idle, .upToDate, .osUnsupported: return nil
+        }
+    }
+
+    var isBusy: Bool {
+        if case .checking = self { return true }
+        return false
     }
 }
 
