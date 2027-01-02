@@ -13,6 +13,7 @@ namespace ProxyLauncher
     {
         public event Action<ProxyBridgeEngineState> StateChanged;
         public event Action<ProxyBridgeLogLine> LogAppended;
+        public event Action<string> WarningRaised;
 
         private readonly string _profileDir;
         private readonly string _logFilePath;
@@ -254,25 +255,20 @@ namespace ProxyLauncher
                 add(entry.ExecutableName);
             }
 
-            // 3. 常见多进程应用补充
+            // 3. 常见多进程应用补充（避免宽泛全域通配符误伤其他 IDE / CLI / 浏览器工具）
             string lowerExe = (entry.ExecutableName ?? "").ToLowerInvariant();
-            string lowerName = (entry.Name ?? "").ToLowerInvariant();
             if (entry.IsAntigravity)
             {
-                add("*language_server*");
+                add(@"*\antigravity\*language_server*");
                 add("agy.exe");
             }
             else if (lowerExe == "chrome.exe")
             {
-                add("*chrome*");
+                add("chrome_proxy.exe");
             }
             else if (lowerExe == "msedge.exe")
             {
                 add("msedgewebview2.exe");
-            }
-            else if (lowerName == "gemini" || lowerExe.Contains("gemini"))
-            {
-                add("*gemini*");
             }
 
             // 4. 用户自定义补充规则
@@ -366,6 +362,13 @@ namespace ProxyLauncher
         /// </summary>
         public static string BuildProfileJson(ProxyConfig config, List<AppEntry> selectedApps)
         {
+            int dropped;
+            return BuildProfileJson(config, selectedApps, out dropped);
+        }
+
+        public static string BuildProfileJson(ProxyConfig config, List<AppEntry> selectedApps, out int droppedCustomProxyApps)
+        {
+            droppedCustomProxyApps = 0;
             string defaultHost;
             int defaultPort;
             string defaultNorm;
@@ -460,6 +463,10 @@ namespace ProxyLauncher
                             proxyConfigs.Add(customCfg);
                             configId = newId;
                         }
+                        else
+                        {
+                            droppedCustomProxyApps++;
+                        }
                     }
                 }
 
@@ -516,14 +523,21 @@ namespace ProxyLauncher
             if (myGen != _generation) return;
 
             string profileJson;
+            int droppedCustomProxyApps = 0;
             try
             {
-                profileJson = BuildProfileJson(config, selectedApps);
+                profileJson = BuildProfileJson(config, selectedApps, out droppedCustomProxyApps);
             }
             catch (Exception ex)
             {
                 RaiseState(ProxyBridgeEngineState.Error(ex.Message));
                 return;
+            }
+            if (droppedCustomProxyApps > 0)
+            {
+                string warn = string.Format("自定义代理节点已达 ProxyBridge 上限（32 个），有 {0} 个应用已回退到默认代理", droppedCustomProxyApps);
+                AppendLog("[WARN] " + warn, true);
+                RaiseWarning(warn);
             }
 
             string profileFile;
@@ -802,6 +816,12 @@ namespace ProxyLauncher
         {
             Action<ProxyBridgeEngineState> handler = StateChanged;
             if (handler != null) handler(state);
+        }
+
+        private void RaiseWarning(string message)
+        {
+            Action<string> handler = WarningRaised;
+            if (handler != null) handler(message);
         }
 
         private void AppendLog(string text, bool isError)

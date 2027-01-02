@@ -311,6 +311,7 @@ namespace ProxyLauncher
             string applyUpdateTarget = null;
             int waitPid = 0;
             string prevVersion = "";
+            bool applyUpdateDeElevate = false;
             string cleanupUpdatePath = null;
             string updatedFromVersion = null;
             if (args != null)
@@ -375,6 +376,10 @@ namespace ProxyLauncher
                     {
                         prevVersion = args[++i];
                     }
+                    else if (string.Equals(args[i], "--de-elevate", StringComparison.OrdinalIgnoreCase))
+                    {
+                        applyUpdateDeElevate = true;
+                    }
                     else if (string.Equals(args[i], "--cleanup-update", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
                     {
                         cleanupUpdatePath = args[++i];
@@ -388,7 +393,7 @@ namespace ProxyLauncher
 
             if (!string.IsNullOrEmpty(applyUpdateTarget))
             {
-                Environment.ExitCode = AppUpdater.RunApplyUpdate(applyUpdateTarget, waitPid, prevVersion);
+                Environment.ExitCode = AppUpdater.RunApplyUpdate(applyUpdateTarget, waitPid, prevVersion, applyUpdateDeElevate);
                 return;
             }
 

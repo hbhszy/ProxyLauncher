@@ -205,6 +205,14 @@ namespace ProxyLauncher
             LaunchCount = 0;
             LastLaunchedAt = 0;
         }
+
+        public AppUsageRecord Clone()
+        {
+            AppUsageRecord copy = new AppUsageRecord();
+            copy.LaunchCount = LaunchCount;
+            copy.LastLaunchedAt = LastLaunchedAt;
+            return copy;
+        }
     }
 
     public sealed class ProxyConfig
@@ -264,6 +272,48 @@ namespace ProxyLauncher
             SkippedUpdateVersion = "";
             LastUpdateCheckAt = 0;
         }
+
+        public ProxyConfig Clone()
+        {
+            ProxyConfig copy = new ProxyConfig();
+            copy.ProxyURL = ProxyURL ?? "";
+            copy.NoProxy = NoProxy ?? "";
+            copy.AutoChromiumFlags = AutoChromiumFlags;
+            copy.InjectAgyGatewayProxy = InjectAgyGatewayProxy;
+            copy.WarnWhenProxyOffline = WarnWhenProxyOffline;
+            copy.PinnedPaths = PinnedPaths != null ? new List<string>(PinnedPaths) : new List<string>();
+            copy.CustomAppPaths = CustomAppPaths != null ? new List<string>(CustomAppPaths) : new List<string>();
+            if (PerAppConfigs != null)
+            {
+                foreach (KeyValuePair<string, PerAppConfig> kv in PerAppConfigs)
+                {
+                    copy.PerAppConfigs[kv.Key] = kv.Value != null ? kv.Value.Clone() : new PerAppConfig();
+                }
+            }
+            if (UsageHistory != null)
+            {
+                foreach (KeyValuePair<string, AppUsageRecord> kv in UsageHistory)
+                {
+                    copy.UsageHistory[kv.Key] = kv.Value != null ? kv.Value.Clone() : new AppUsageRecord();
+                }
+            }
+
+            copy.ProxyBridgeEnabled = ProxyBridgeEnabled;
+            copy.ProxyBridgeProxyType = ProxyBridgeProxyType;
+            copy.ProxyBridgeEnableDNS = ProxyBridgeEnableDNS;
+            copy.AutoResumeAfterTun = AutoResumeAfterTun;
+            copy.ProxyBridgeAppPaths = ProxyBridgeAppPaths != null ? new List<string>(ProxyBridgeAppPaths) : new List<string>();
+            copy.ProxyBridgeInitialized = ProxyBridgeInitialized;
+            copy.ProxyBridgeCustomDir = ProxyBridgeCustomDir ?? "";
+
+            copy.ManagedAppPaths = ManagedAppPaths != null ? new List<string>(ManagedAppPaths) : new List<string>();
+            copy.ManagedAppsInitialized = ManagedAppsInitialized;
+
+            copy.AutoCheckUpdates = AutoCheckUpdates;
+            copy.SkippedUpdateVersion = SkippedUpdateVersion ?? "";
+            copy.LastUpdateCheckAt = LastUpdateCheckAt;
+            return copy;
+        }
     }
 
     public sealed class AppEntry
@@ -292,6 +342,28 @@ namespace ProxyLauncher
                 return IconSourcePathLight;
             }
             return IconSourcePath;
+        }
+
+        public AppEntry Clone()
+        {
+            AppEntry copy = new AppEntry();
+            copy.Id = Id;
+            copy.Path = Path;
+            copy.Name = Name;
+            copy.ExecutableName = ExecutableName;
+            copy.ShortcutPath = ShortcutPath;
+            copy.IconSourcePath = IconSourcePath;
+            copy.IconSourcePathLight = IconSourcePathLight;
+            copy.Aumid = Aumid;
+            copy.PackageName = PackageName;
+            copy.IsChromiumBased = IsChromiumBased;
+            copy.IsAntigravity = IsAntigravity;
+            copy.IsCustomAdded = IsCustomAdded;
+            copy.IsPinned = IsPinned;
+            copy.IsRunning = IsRunning;
+            copy.IsProxiedByUs = IsProxiedByUs;
+            copy.IsProxyBridgeSelected = IsProxyBridgeSelected;
+            return copy;
         }
     }
 
@@ -696,22 +768,39 @@ namespace ProxyLauncher
 
     public sealed class ConfigStore
     {
+        private const long MaxErrorLogBytes = 128 * 1024;
         private readonly string _configDir;
         private readonly string _configFile;
+        private readonly string _errorLogFile;
+
+        public string LastError { get; private set; }
 
         public ConfigStore()
+            : this(ResolveDefaultConfigDir())
+        {
+        }
+
+        public ConfigStore(string configDir)
+        {
+            _configDir = string.IsNullOrWhiteSpace(configDir) ? ResolveDefaultConfigDir() : configDir;
+            _configFile = Path.Combine(_configDir, "config.json");
+            _errorLogFile = Path.Combine(_configDir, "error.log");
+            LastError = "";
+        }
+
+        private static string ResolveDefaultConfigDir()
         {
             string appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
             if (string.IsNullOrEmpty(appData))
             {
                 appData = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "AppData", "Roaming");
             }
-            _configDir = Path.Combine(appData, "ProxyLauncher");
-            _configFile = Path.Combine(_configDir, "config.json");
+            return Path.Combine(appData, "ProxyLauncher");
         }
 
         public string ConfigDir { get { return _configDir; } }
         public string ConfigPath { get { return _configFile; } }
+        public string ErrorLogPath { get { return _errorLogFile; } }
 
         public ProxyConfig Load()
         {
@@ -729,16 +818,20 @@ namespace ProxyLauncher
                 ser.MaxJsonLength = 8 * 1024 * 1024;
                 Dictionary<string, object> root = ser.DeserializeObject(json) as Dictionary<string, object>;
                 if (root == null) return new ProxyConfig();
+                LastError = "";
                 return ParseConfig(root);
             }
-            catch
+            catch (Exception ex)
             {
+                LastError = ex.Message;
+                LogStoreError("Load", ex);
                 return new ProxyConfig();
             }
         }
 
-        public void Save(ProxyConfig config)
+        public bool Save(ProxyConfig config)
         {
+            string tempFile = _configFile + ".tmp";
             try
             {
                 if (!Directory.Exists(_configDir))
@@ -748,7 +841,6 @@ namespace ProxyLauncher
 
                 Dictionary<string, object> root = SerializeConfig(config);
                 string json = JsonWriter.SerializePretty(root);
-                string tempFile = _configFile + ".tmp";
                 File.WriteAllText(tempFile, json, new UTF8Encoding(false));
                 if (File.Exists(_configFile))
                 {
@@ -758,11 +850,45 @@ namespace ProxyLauncher
                 {
                     File.Move(tempFile, _configFile);
                 }
+                LastError = "";
+                return true;
             }
-            catch
+            catch (Exception ex)
             {
-                // Best effort persistence
+                LastError = ex.Message;
+                LogStoreError("Save", ex);
+                try { if (File.Exists(tempFile)) File.Delete(tempFile); } catch { }
+                return false;
             }
+        }
+
+        private void LogStoreError(string op, Exception ex)
+        {
+            string msg = string.Format(
+                CultureInfo.InvariantCulture,
+                "[{0:yyyy-MM-dd HH:mm:ss}] ConfigStore.{1} failed ({2}): {3}{4}",
+                DateTime.Now,
+                op,
+                _configFile,
+                ex != null ? ex.Message : "unknown error",
+                Environment.NewLine);
+            try { System.Diagnostics.Trace.WriteLine(msg.TrimEnd()); } catch { }
+            try
+            {
+                if (!Directory.Exists(_configDir))
+                {
+                    Directory.CreateDirectory(_configDir);
+                }
+                if (File.Exists(_errorLogFile) && new FileInfo(_errorLogFile).Length > MaxErrorLogBytes)
+                {
+                    File.WriteAllText(_errorLogFile, msg, new UTF8Encoding(false));
+                }
+                else
+                {
+                    File.AppendAllText(_errorLogFile, msg, new UTF8Encoding(false));
+                }
+            }
+            catch { }
         }
 
         private static Dictionary<string, object> SerializeConfig(ProxyConfig cfg)

@@ -735,6 +735,36 @@ struct UpdateError: LocalizedError, Sendable {
     var errorDescription: String? { message }
 }
 
+private final class TrustedRedirectSessionDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    private let lock = NSLock()
+    private var rejectedError: UpdateError?
+
+    func currentError() -> UpdateError? {
+        lock.lock()
+        defer { lock.unlock() }
+        return rejectedError
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        if let target = request.url?.absoluteString, AppUpdater.isTrustedGitHubURL(target) {
+            completionHandler(request)
+        } else {
+            let host = request.url?.host ?? "unknown"
+            lock.lock()
+            rejectedError = UpdateError(message: "更新请求被重定向到不受信任的地址（\(host)）")
+            lock.unlock()
+            completionHandler(nil)
+            task.cancel()
+        }
+    }
+}
+
 private final class UpdateDownloadSessionDelegate: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
     private let destinationURL: URL
     private let fallbackTotalBytes: Int64
@@ -743,6 +773,7 @@ private final class UpdateDownloadSessionDelegate: NSObject, URLSessionDownloadD
     private var continuation: CheckedContinuation<URL, Error>?
     private var lastReportTime: Date = .distantPast
     private var moveError: Error?
+    private var redirectError: UpdateError?
 
     init(
         destinationURL: URL,
@@ -816,7 +847,34 @@ private final class UpdateDownloadSessionDelegate: NSObject, URLSessionDownloadD
         }
     }
 
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        if let target = request.url?.absoluteString, AppUpdater.isTrustedGitHubURL(target) {
+            completionHandler(request)
+        } else {
+            let host = request.url?.host ?? "unknown"
+            lock.lock()
+            redirectError = UpdateError(message: "更新下载被重定向到不受信任的地址（\(host)）")
+            lock.unlock()
+            completionHandler(nil)
+            task.cancel()
+        }
+    }
+
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        lock.lock()
+        let redirErr = redirectError
+        lock.unlock()
+        if let redirErr {
+            finishOnce(.failure(redirErr))
+            return
+        }
+
         if let error {
             let nsErr = error as NSError
             if nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled {
@@ -824,6 +882,11 @@ private final class UpdateDownloadSessionDelegate: NSObject, URLSessionDownloadD
             } else {
                 finishOnce(.failure(UpdateError(message: "下载失败：\(error.localizedDescription)")))
             }
+            return
+        }
+
+        if let finalURL = task.response?.url?.absoluteString, !AppUpdater.isTrustedGitHubURL(finalURL) {
+            finishOnce(.failure(UpdateError(message: "更新下载最终地址不受信任")))
             return
         }
 
@@ -909,7 +972,7 @@ enum AppUpdater {
         return 0
     }
 
-    private static func isTrustedGitHubURL(_ raw: String) -> Bool {
+    static func isTrustedGitHubURL(_ raw: String) -> Bool {
         guard let url = URL(string: raw),
               url.scheme?.lowercased() == "https",
               let host = url.host?.lowercased() else {
@@ -921,7 +984,7 @@ enum AppUpdater {
             || host.hasSuffix(".githubusercontent.com")
     }
 
-    private static func makeProxyDictionary(rawProxyURL: String) -> [AnyHashable: Any]? {
+    static func makeProxyDictionary(rawProxyURL: String) -> [AnyHashable: Any]? {
         let normalized = ProxyURLParser.normalize(rawProxyURL)
         guard !normalized.isEmpty,
               let components = URLComponents(string: normalized),
@@ -981,18 +1044,35 @@ enum AppUpdater {
     }
 
     private static func fetchData(urlString: String, config: URLSessionConfiguration) async throws -> Data {
-        guard let url = URL(string: urlString) else {
-            throw UpdateError(message: "无效的请求地址")
+        guard isTrustedGitHubURL(urlString), let url = URL(string: urlString) else {
+            throw UpdateError(message: "无效或不受信任的请求地址")
         }
         var request = URLRequest(url: url)
         request.httpMethod = "GET"
         request.setValue("ProxyLauncher/\(currentVersion)", forHTTPHeaderField: "User-Agent")
         request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
 
-        let session = URLSession(configuration: config)
+        let redirectDelegate = TrustedRedirectSessionDelegate()
+        let session = URLSession(configuration: config, delegate: redirectDelegate, delegateQueue: nil)
         defer { session.finishTasksAndInvalidate() }
 
-        let (data, response) = try await session.data(for: request)
+        let data: Data
+        let response: URLResponse
+        do {
+            (data, response) = try await session.data(for: request)
+        } catch {
+            if let redirErr = redirectDelegate.currentError() {
+                throw redirErr
+            }
+            throw error
+        }
+
+        if let redirErr = redirectDelegate.currentError() {
+            throw redirErr
+        }
+        if let finalURL = response.url?.absoluteString, !isTrustedGitHubURL(finalURL) {
+            throw UpdateError(message: "更新请求最终地址不受信任")
+        }
         if let httpResp = response as? HTTPURLResponse, !(200...299).contains(httpResp.statusCode) {
             if httpResp.statusCode == 403 {
                 throw UpdateError(message: "GitHub API 访问受限（HTTP 403），请稍后再试")

@@ -263,10 +263,10 @@ final class ProxyBridgeController {
         // 1. v4.1.3+ 完整路径通配符：覆盖整个 .app 内部所有 Helper / Renderer / PlugIns / language_server
         add("\(entry.path)/*")
 
-        // 2. Bundle Identifier 及前缀通配
+        // 2. Bundle Identifier 及子服务前缀通配（带点号边界，避免误匹配同前缀兄弟应用）
         if !entry.bundleId.isEmpty {
             add(entry.bundleId)
-            add("\(entry.bundleId)*")
+            add("\(entry.bundleId).*")
         }
 
         // 3. 主可执行文件名
@@ -278,14 +278,12 @@ final class ProxyBridgeController {
         let lowerId = entry.bundleId.lowercased()
         let lowerName = entry.name.lowercased()
         if entry.isAntigravity {
-            add("language_server")
+            add("*/antigravity/*language_server*")
             add("agy")
         } else if lowerId == "com.google.geminimacos" || lowerName == "gemini" {
             add("GeminiAppLauncher")
         } else if lowerId == "com.apple.safari" {
             add("com.apple.WebKit.Networking")
-        } else if lowerId.hasPrefix("com.google.chrome") {
-            add("*chrome*")
         }
 
         // 5. 用户自定义的额外匹配项
@@ -317,7 +315,7 @@ final class ProxyBridgeController {
                 "type": config.proxyBridgeProxyType.rawValue,
                 "host": defaultParsed.host,
                 "port": defaultParsed.port,
-                "sendDomain": true
+                "sendDomain": config.proxyBridgeEnableDNS
             ]
         ]
 
@@ -332,7 +330,7 @@ final class ProxyBridgeController {
                 "processNames": "*",
                 "targetHosts": "127.0.0.1; ::1",
                 "targetPorts": "*",
-                "protocol": "TCP",
+                "protocol": "BOTH",
                 "action": "DIRECT",
                 "enabled": true
             ],
@@ -342,7 +340,7 @@ final class ProxyBridgeController {
                 "processNames": "*",
                 "targetHosts": "10.*.*.*; 172.16.0.0-172.31.255.255; 192.168.*.*",
                 "targetPorts": "*",
-                "protocol": "TCP",
+                "protocol": "BOTH",
                 "action": "DIRECT",
                 "enabled": true
             ]
@@ -369,7 +367,7 @@ final class ProxyBridgeController {
                         "type": schemeType,
                         "host": parsed.host,
                         "port": parsed.port,
-                        "sendDomain": true
+                        "sendDomain": config.proxyBridgeEnableDNS
                     ])
                     action = pid
                 }

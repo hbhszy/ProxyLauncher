@@ -376,7 +376,8 @@ enum ProxyURLParser {
               let host = components.host, !host.isEmpty else {
             return nil
         }
-        let port = components.port ?? (components.scheme == "https" ? 443 : 80)
+        let scheme = (components.scheme ?? "http").lowercased()
+        let port = components.port ?? (scheme == "https" ? 443 : (scheme.hasPrefix("socks") ? 1080 : 80))
         guard port > 0 && port <= 65535 else { return nil }
         return (host, port, normalized)
     }

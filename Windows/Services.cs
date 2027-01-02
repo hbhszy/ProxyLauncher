@@ -7,7 +7,9 @@ using System.IO;
 using System.Net;
 using System.Net.NetworkInformation;
 using System.Net.Sockets;
+using System.Security.AccessControl;
 using System.Security.Cryptography;
+using System.Security.Principal;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -118,33 +120,46 @@ namespace ProxyLauncher
 
     public static class TunDetector
     {
+        public sealed class InterfaceSnapshot
+        {
+            public int InterfaceIndex;
+            public string Name;
+            public string Description;
+            public List<byte[]> Ipv4Addresses;
+        }
+
         private static readonly string[] ExcludedKeywords = new string[]
         {
             "npcap", "filter", "scheduler", "miniport", "teredo", "6to4",
             "ip-https", "loopback", "hyper-v", "vmware", "virtualbox",
-            "tailscale", "zerotier", "sangfor", "f5 networks"
+            "tailscale", "zerotier", "sangfor", "f5 networks",
+            "wireguard", "cloudflare", "warp", "openvpn", "nordlynx",
+            "mullvad", "proton", "easytier"
         };
 
-        private static readonly string[] TunDescriptionKeywords = new string[]
+        private static readonly string[] ExplicitProxyTunKeywords = new string[]
         {
-            "meta tunnel", "wintun", "clash", "mihomo", "sing-box",
+            "meta tunnel", "clash", "mihomo", "sing-box",
             "sing-tun", "flclash", "hiddify", "nekobox", "nekoray", "v2rayn"
         };
 
-        private static readonly string[] TunNameKeywords = new string[]
+        private static readonly string[] GenericTunKeywords = new string[]
         {
-            "mihomo", "clash", "sing-tun", "flclash", "hiddify", "utun"
+            "wintun", "utun"
         };
 
         /// <summary>
         /// Returns a short display name of the active proxy TUN adapter (e.g. "Mihomo"),
         /// or null if no active proxy TUN adapter is detected.
+        /// Mirrors macOS TunDetector: validates IPv4 proxy subnets and IPv4 routing table
+        /// so split-tunnel VPNs (WireGuard / WARP / OpenVPN / Tailscale) are not misclassified.
         /// </summary>
         public static string DetectActiveTunAdapter()
         {
             try
             {
                 NetworkInterface[] nics = NetworkInterface.GetAllNetworkInterfaces();
+                List<InterfaceSnapshot> snapshots = new List<InterfaceSnapshot>();
                 for (int i = 0; i < nics.Length; i++)
                 {
                     NetworkInterface nic = nics[i];
@@ -152,34 +167,233 @@ namespace ProxyLauncher
                     if (nic.OperationalStatus != OperationalStatus.Up) continue;
                     if (nic.NetworkInterfaceType == NetworkInterfaceType.Loopback) continue;
 
-                    string name = nic.Name ?? "";
-                    string desc = nic.Description ?? "";
-                    string nameLower = name.ToLowerInvariant();
-                    string descLower = desc.ToLowerInvariant();
+                    InterfaceSnapshot snap = new InterfaceSnapshot();
+                    snap.Name = nic.Name ?? "";
+                    snap.Description = nic.Description ?? "";
+                    snap.InterfaceIndex = -1;
+                    snap.Ipv4Addresses = new List<byte[]>();
 
-                    if (ContainsAny(nameLower, ExcludedKeywords) || ContainsAny(descLower, ExcludedKeywords))
+                    try
                     {
-                        continue;
-                    }
-
-                    bool matchedDesc = ContainsAny(descLower, TunDescriptionKeywords);
-                    bool matchedName = ContainsAny(nameLower, TunNameKeywords);
-
-                    if (matchedDesc || matchedName)
-                    {
-                        string label = !string.IsNullOrWhiteSpace(name) ? name.Trim() : desc.Trim();
-                        if (!string.IsNullOrWhiteSpace(desc)
-                            && !string.Equals(label, desc.Trim(), StringComparison.OrdinalIgnoreCase)
-                            && label.Length <= 20)
+                        IPInterfaceProperties ipProps = nic.GetIPProperties();
+                        if (ipProps != null)
                         {
-                            return label;
+                            try
+                            {
+                                IPv4InterfaceProperties v4Props = ipProps.GetIPv4Properties();
+                                if (v4Props != null) snap.InterfaceIndex = v4Props.Index;
+                            }
+                            catch { }
+
+                            UnicastIPAddressInformationCollection unicasts = ipProps.UnicastAddresses;
+                            if (unicasts != null)
+                            {
+                                for (int j = 0; j < unicasts.Count; j++)
+                                {
+                                    IPAddress addr = unicasts[j].Address;
+                                    if (addr != null && addr.AddressFamily == AddressFamily.InterNetwork)
+                                    {
+                                        byte[] bytes = addr.GetAddressBytes();
+                                        if (bytes != null && bytes.Length == 4)
+                                        {
+                                            snap.Ipv4Addresses.Add(bytes);
+                                        }
+                                    }
+                                }
+                            }
                         }
-                        return string.IsNullOrWhiteSpace(label) ? "TUN" : label;
                     }
+                    catch { }
+
+                    snapshots.Add(snap);
                 }
+
+                return DetectFromSnapshot(snapshots, Win32Interop.SnapshotIpv4Routes);
             }
             catch { }
             return null;
+        }
+
+        public static string DetectFromSnapshot(List<InterfaceSnapshot> upInterfaces, List<Win32Interop.Ipv4RouteEntry> routes)
+        {
+            return DetectFromSnapshot(upInterfaces, delegate() { return routes; });
+        }
+
+        private static string DetectFromSnapshot(List<InterfaceSnapshot> upInterfaces, Func<List<Win32Interop.Ipv4RouteEntry>> routeProvider)
+        {
+            if (upInterfaces == null || upInterfaces.Count == 0) return null;
+
+            List<InterfaceSnapshot> routingCandidates = new List<InterfaceSnapshot>();
+
+            for (int i = 0; i < upInterfaces.Count; i++)
+            {
+                InterfaceSnapshot nic = upInterfaces[i];
+                if (nic == null) continue;
+
+                string name = nic.Name ?? "";
+                string desc = nic.Description ?? "";
+                string nameLower = name.ToLowerInvariant();
+                string descLower = desc.ToLowerInvariant();
+
+                if (ContainsAny(nameLower, ExcludedKeywords) || ContainsAny(descLower, ExcludedKeywords))
+                {
+                    continue;
+                }
+
+                bool isExplicitProxyTun = ContainsAny(nameLower, ExplicitProxyTunKeywords)
+                    || ContainsAny(descLower, ExplicitProxyTunKeywords);
+                bool isGenericTun = ContainsAny(nameLower, GenericTunKeywords)
+                    || ContainsAny(descLower, GenericTunKeywords)
+                    || IsTunNamePrefix(nameLower);
+
+                if (!isExplicitProxyTun && !isGenericTun)
+                {
+                    continue;
+                }
+
+                bool hasValidIpv4 = false;
+                bool hasHighConfidenceProxyIp = false;
+                if (nic.Ipv4Addresses != null)
+                {
+                    for (int j = 0; j < nic.Ipv4Addresses.Count; j++)
+                    {
+                        byte[] b = nic.Ipv4Addresses[j];
+                        if (b == null || b.Length != 4) continue;
+                        if (b[0] == 0 && b[1] == 0 && b[2] == 0 && b[3] == 0) continue;
+                        // Exclude loopback (127/8), APIPA (169.254/16), and CGNAT/Tailscale (100.64/10)
+                        if (b[0] == 127) continue;
+                        if (b[0] == 169 && b[1] == 254) continue;
+                        if (b[0] == 100 && b[1] >= 64 && b[1] <= 127) continue;
+
+                        hasValidIpv4 = true;
+
+                        // Clash / Mihomo / FlClash / Surge / Stash standard TUN subnet: 198.18.0.0/15
+                        if (b[0] == 198 && (b[1] == 18 || b[1] == 19))
+                        {
+                            hasHighConfidenceProxyIp = true;
+                            break;
+                        }
+                        // sing-box / Hiddify / NekoBox / v2rayN standard TUN gateway: 172.18.0.1-2 / 172.19.0.1-2
+                        if (b[0] == 172 && (b[1] == 18 || b[1] == 19) && b[2] == 0 && b[3] <= 2)
+                        {
+                            hasHighConfidenceProxyIp = true;
+                            break;
+                        }
+                    }
+                }
+
+                if (hasHighConfidenceProxyIp)
+                {
+                    return FormatAdapterLabel(name, desc);
+                }
+
+                if (isExplicitProxyTun && hasValidIpv4)
+                {
+                    return FormatAdapterLabel(name, desc);
+                }
+
+                if (hasValidIpv4 && nic.InterfaceIndex > 0)
+                {
+                    routingCandidates.Add(nic);
+                }
+            }
+
+            if (routingCandidates.Count > 0 && routeProvider != null)
+            {
+                List<Win32Interop.Ipv4RouteEntry> routes = routeProvider();
+                if (routes != null && routes.Count > 0)
+                {
+                    HashSet<uint> hijackingIfs = FindGlobalRouteInterfaces(routes);
+                    for (int i = 0; i < routingCandidates.Count; i++)
+                    {
+                        InterfaceSnapshot cand = routingCandidates[i];
+                        if (hijackingIfs.Contains((uint)cand.InterfaceIndex))
+                        {
+                            return FormatAdapterLabel(cand.Name, cand.Description);
+                        }
+                    }
+                }
+            }
+
+            return null;
+        }
+
+        private static HashSet<uint> FindGlobalRouteInterfaces(List<Win32Interop.Ipv4RouteEntry> routes)
+        {
+            HashSet<uint> result = new HashSet<uint>();
+            HashSet<uint> splitLow = new HashSet<uint>();
+            HashSet<uint> splitHigh = new HashSet<uint>();
+            uint minDefaultMetric = uint.MaxValue;
+            List<Win32Interop.Ipv4RouteEntry> defaultRoutes = new List<Win32Interop.Ipv4RouteEntry>();
+
+            // Network byte order uint constants on little-endian Windows:
+            // 0.0.0.0 -> 0x00000000, 128.0.0.0 (/1 mask or high-half dest) -> 0x00000080
+            const uint HalfMask = 0x00000080u;
+            const uint HighHalfDest = 0x00000080u;
+
+            for (int i = 0; i < routes.Count; i++)
+            {
+                Win32Interop.Ipv4RouteEntry r = routes[i];
+                if (r == null) continue;
+                if (r.Dest == 0u && r.Mask == 0u)
+                {
+                    defaultRoutes.Add(r);
+                    if (r.Metric < minDefaultMetric)
+                    {
+                        minDefaultMetric = r.Metric;
+                    }
+                }
+                else if (r.Dest == 0u && r.Mask == HalfMask)
+                {
+                    splitLow.Add(r.IfIndex);
+                }
+                else if (r.Dest == HighHalfDest && r.Mask == HalfMask)
+                {
+                    splitHigh.Add(r.IfIndex);
+                }
+            }
+
+            foreach (uint ifIdx in splitLow)
+            {
+                if (splitHigh.Contains(ifIdx))
+                {
+                    result.Add(ifIdx);
+                }
+            }
+
+            if (defaultRoutes.Count > 0)
+            {
+                for (int i = 0; i < defaultRoutes.Count; i++)
+                {
+                    if (defaultRoutes[i].Metric == minDefaultMetric)
+                    {
+                        result.Add(defaultRoutes[i].IfIndex);
+                    }
+                }
+            }
+
+            return result;
+        }
+
+        private static bool IsTunNamePrefix(string nameLower)
+        {
+            if (string.IsNullOrEmpty(nameLower)) return false;
+            if (!nameLower.StartsWith("tun", StringComparison.Ordinal)) return false;
+            if (nameLower.Length == 3) return true;
+            char next = nameLower[3];
+            return char.IsDigit(next) || next == '-' || next == '_';
+        }
+
+        private static string FormatAdapterLabel(string name, string desc)
+        {
+            string label = !string.IsNullOrWhiteSpace(name) ? name.Trim() : (desc ?? "").Trim();
+            if (!string.IsNullOrWhiteSpace(desc)
+                && !string.Equals(label, desc.Trim(), StringComparison.OrdinalIgnoreCase)
+                && label.Length <= 20)
+            {
+                return label;
+            }
+            return string.IsNullOrWhiteSpace(label) ? "TUN" : label;
         }
 
         private static bool ContainsAny(string haystack, string[] needles)
@@ -1752,10 +1966,40 @@ namespace ProxyLauncher
                     "  </Actions>\r\n" +
                     "</Task>";
 
-                string tempXml = Path.Combine(Path.GetTempPath(), "ProxyLauncher_Task.xml");
-                File.WriteAllText(tempXml, xml, System.Text.Encoding.Unicode);
+                string winTemp = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "Temp");
+                string taskTempDir = Path.Combine(winTemp, "ProxyLauncher-task-" + Guid.NewGuid().ToString("N"));
+                DirectorySecurity dirSec = new DirectorySecurity();
+                dirSec.SetAccessRuleProtection(true, false);
+                dirSec.AddAccessRule(new FileSystemAccessRule(
+                    new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null),
+                    FileSystemRights.FullControl,
+                    InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
+                    PropagationFlags.None,
+                    AccessControlType.Allow));
+                dirSec.AddAccessRule(new FileSystemAccessRule(
+                    new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null),
+                    FileSystemRights.FullControl,
+                    InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
+                    PropagationFlags.None,
+                    AccessControlType.Allow));
+
+                Directory.CreateDirectory(taskTempDir, dirSec);
+                if ((File.GetAttributes(taskTempDir) & FileAttributes.ReparsePoint) != 0)
+                {
+                    throw new IOException("临时计划任务目录异常");
+                }
+
+                string tempXml = Path.Combine(taskTempDir, "task.xml");
                 try
                 {
+                    byte[] bom = System.Text.Encoding.Unicode.GetPreamble();
+                    byte[] xmlBytes = System.Text.Encoding.Unicode.GetBytes(xml);
+                    using (FileStream fs = new FileStream(tempXml, FileMode.CreateNew, FileAccess.Write, FileShare.Read))
+                    {
+                        if (bom != null && bom.Length > 0) fs.Write(bom, 0, bom.Length);
+                        fs.Write(xmlBytes, 0, xmlBytes.Length);
+                    }
+
                     int code = RunSchtasks("/Create /TN \"" + TaskName + "\" /XML \"" + tempXml + "\" /F");
                     if (code == 0) return true;
                     errorMessage = "计划任务创建失败（退出码 " + code + "）";
@@ -1763,7 +2007,8 @@ namespace ProxyLauncher
                 }
                 finally
                 {
-                    try { File.Delete(tempXml); } catch { }
+                    try { if (File.Exists(tempXml)) File.Delete(tempXml); } catch { }
+                    try { if (Directory.Exists(taskTempDir)) Directory.Delete(taskTempDir, true); } catch { }
                 }
             }
             catch (Exception ex)
@@ -2421,8 +2666,27 @@ namespace ProxyLauncher
             _tlsInitialized = true;
             try
             {
-                // 3072 = SecurityProtocolType.Tls12, 768 = SecurityProtocolType.Tls11
-                ServicePointManager.SecurityProtocol |= (SecurityProtocolType)3072 | (SecurityProtocolType)768;
+                // Prefer OS SystemDefault (0) so Schannel negotiates TLS 1.2 / TLS 1.3 and keeps legacy SSL3/TLS1.0/TLS1.1 disabled.
+                if (ServicePointManager.SecurityProtocol != (SecurityProtocolType)0)
+                {
+                    try
+                    {
+                        ServicePointManager.SecurityProtocol = (SecurityProtocolType)0;
+                    }
+                    catch
+                    {
+                        // Older .NET runtimes without SystemDefault: explicitly assign TLS 1.2 (+ TLS 1.3 if supported) without |= legacy bits.
+                        try
+                        {
+                            // 3072 = Tls12, 12288 = Tls13
+                            ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072 | (SecurityProtocolType)12288;
+                        }
+                        catch
+                        {
+                            ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072;
+                        }
+                    }
+                }
             }
             catch { }
         }
@@ -2475,7 +2739,7 @@ namespace ProxyLauncher
             return result;
         }
 
-        private static bool IsTrustedGitHubUrl(string url)
+        public static bool IsTrustedGitHubUrl(string url)
         {
             Uri uri;
             if (!Uri.TryCreate(url, UriKind.Absolute, out uri)) return false;
@@ -2533,50 +2797,133 @@ namespace ProxyLauncher
             return await action(WebRequest.GetSystemWebProxy());
         }
 
+        private static bool IsRedirectStatusCode(int statusCode)
+        {
+            return statusCode == 301 || statusCode == 302 || statusCode == 303 || statusCode == 307 || statusCode == 308;
+        }
+
+        private static async Task<HttpWebResponse> SendWithTrustedRedirectsAsync(
+            string url,
+            string acceptHeader,
+            IWebProxy proxy,
+            int timeoutMs,
+            int readWriteTimeoutMs,
+            CancellationToken ct)
+        {
+            Uri currentUri;
+            if (!Uri.TryCreate(url, UriKind.Absolute, out currentUri) || !IsTrustedGitHubUrl(currentUri.AbsoluteUri))
+            {
+                throw new InvalidOperationException("更新请求地址无效或不受信任");
+            }
+
+            const int maxRedirects = 6;
+            for (int hop = 0; hop <= maxRedirects; hop++)
+            {
+                ct.ThrowIfCancellationRequested();
+
+                HttpWebRequest req = (HttpWebRequest)WebRequest.Create(currentUri);
+                req.Method = "GET";
+                req.UserAgent = "ProxyLauncher/" + AppInstaller.AppVersionString;
+                if (!string.IsNullOrEmpty(acceptHeader) && hop == 0)
+                {
+                    req.Accept = acceptHeader;
+                }
+                req.Timeout = timeoutMs;
+                req.ReadWriteTimeout = readWriteTimeoutMs;
+                req.AllowAutoRedirect = false;
+                req.Proxy = proxy;
+
+                HttpWebResponse httpResp = null;
+                using (ct.Register(delegate() { try { req.Abort(); } catch { } }))
+                {
+                    try
+                    {
+                        httpResp = (HttpWebResponse)(await req.GetResponseAsync());
+                    }
+                    catch (WebException ex)
+                    {
+                        if (ct.IsCancellationRequested)
+                        {
+                            throw new OperationCanceledException(ct);
+                        }
+                        HttpWebResponse errResp = ex.Response as HttpWebResponse;
+                        if (errResp != null && IsRedirectStatusCode((int)errResp.StatusCode))
+                        {
+                            httpResp = errResp;
+                        }
+                        else
+                        {
+                            throw;
+                        }
+                    }
+                }
+
+                int code = (int)httpResp.StatusCode;
+                if (IsRedirectStatusCode(code))
+                {
+                    string location = httpResp.Headers["Location"];
+                    httpResp.Dispose();
+
+                    if (hop >= maxRedirects)
+                    {
+                        throw new InvalidOperationException("更新请求重定向次数过多");
+                    }
+                    Uri nextUri;
+                    if (string.IsNullOrWhiteSpace(location) || !Uri.TryCreate(currentUri, location, out nextUri))
+                    {
+                        throw new InvalidOperationException("更新服务器返回无效重定向地址");
+                    }
+                    if (!IsTrustedGitHubUrl(nextUri.AbsoluteUri))
+                    {
+                        throw new InvalidOperationException("更新请求被重定向到不受信任的地址（" + nextUri.Host + "）");
+                    }
+                    currentUri = nextUri;
+                    continue;
+                }
+
+                if (httpResp.ResponseUri == null || !IsTrustedGitHubUrl(httpResp.ResponseUri.AbsoluteUri))
+                {
+                    httpResp.Dispose();
+                    throw new InvalidOperationException("更新请求最终地址不受信任");
+                }
+                return httpResp;
+            }
+
+            throw new InvalidOperationException("更新请求重定向次数过多");
+        }
+
         private static async Task<string> FetchStringAsync(string url, IWebProxy proxy, int timeoutMs, CancellationToken ct)
         {
-            HttpWebRequest req = (HttpWebRequest)WebRequest.Create(url);
-            req.Method = "GET";
-            req.UserAgent = "ProxyLauncher/" + AppInstaller.AppVersionString;
-            req.Accept = "application/vnd.github+json";
-            req.Timeout = timeoutMs;
-            req.ReadWriteTimeout = timeoutMs;
-            req.AllowAutoRedirect = true;
-            req.Proxy = proxy;
-
-            using (ct.Register(delegate() { try { req.Abort(); } catch { } }))
+            try
             {
-                try
+                using (HttpWebResponse resp = await SendWithTrustedRedirectsAsync(url, "application/vnd.github+json", proxy, timeoutMs, timeoutMs, ct))
+                using (Stream stream = resp.GetResponseStream())
+                using (StreamReader reader = new StreamReader(stream, Encoding.UTF8))
                 {
-                    using (WebResponse resp = await req.GetResponseAsync())
-                    using (Stream stream = resp.GetResponseStream())
-                    using (StreamReader reader = new StreamReader(stream, Encoding.UTF8))
-                    {
-                        return await reader.ReadToEndAsync();
-                    }
+                    return await reader.ReadToEndAsync();
                 }
-                catch (WebException ex)
+            }
+            catch (WebException ex)
+            {
+                if (ct.IsCancellationRequested)
                 {
-                    if (ct.IsCancellationRequested)
-                    {
-                        throw new OperationCanceledException(ct);
-                    }
-                    HttpWebResponse httpResp = ex.Response as HttpWebResponse;
-                    if (httpResp != null)
-                    {
-                        int code = (int)httpResp.StatusCode;
-                        if (code == 403)
-                        {
-                            throw new InvalidOperationException("GitHub API 访问受限（HTTP 403），请稍后再试");
-                        }
-                        if (code == 404)
-                        {
-                            throw new InvalidOperationException("未找到可用的正式发行版（HTTP 404，若仓库为私有请先设为公开）");
-                        }
-                        throw new InvalidOperationException(string.Format("服务器返回异常（HTTP {0}）", code));
-                    }
-                    throw new InvalidOperationException(ex.Message);
+                    throw new OperationCanceledException(ct);
                 }
+                HttpWebResponse httpResp = ex.Response as HttpWebResponse;
+                if (httpResp != null)
+                {
+                    int code = (int)httpResp.StatusCode;
+                    if (code == 403)
+                    {
+                        throw new InvalidOperationException("GitHub API 访问受限（HTTP 403），请稍后再试");
+                    }
+                    if (code == 404)
+                    {
+                        throw new InvalidOperationException("未找到可用的正式发行版（HTTP 404，若仓库为私有请先设为公开）");
+                    }
+                    throw new InvalidOperationException(string.Format("服务器返回异常（HTTP {0}）", code));
+                }
+                throw new InvalidOperationException(ex.Message);
             }
         }
 
@@ -2763,11 +3110,13 @@ namespace ProxyLauncher
                 throw new InvalidOperationException("checksums-sha256.txt 中缺少 " + release.AssetName + " 的哈希记录");
             }
 
-            string tempDir = Path.Combine(Path.GetTempPath(), "ProxyLauncher-update");
+            string tempDir = Path.Combine(
+                Path.GetTempPath(),
+                "ProxyLauncher-update-" + Guid.NewGuid().ToString("N").Substring(0, 12));
             Directory.CreateDirectory(tempDir);
             string tempFile = Path.Combine(
                 tempDir,
-                string.Format("ProxyLauncher-{0}-{1}.exe", release.Version, Guid.NewGuid().ToString("N").Substring(0, 8)));
+                string.Format("ProxyLauncher-{0}.exe", release.Version));
 
             try
             {
@@ -2818,6 +3167,7 @@ namespace ProxyLauncher
             catch
             {
                 try { if (File.Exists(tempFile)) File.Delete(tempFile); } catch { }
+                try { if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true); } catch { }
                 throw;
             }
         }
@@ -2830,59 +3180,48 @@ namespace ProxyLauncher
             Action<double, long, long> onProgress,
             CancellationToken ct)
         {
-            HttpWebRequest req = (HttpWebRequest)WebRequest.Create(url);
-            req.Method = "GET";
-            req.UserAgent = "ProxyLauncher/" + AppInstaller.AppVersionString;
-            req.Timeout = 20000;
-            req.ReadWriteTimeout = 30000;
-            req.AllowAutoRedirect = true;
-            req.Proxy = proxy;
-
-            using (ct.Register(delegate() { try { req.Abort(); } catch { } }))
+            try
             {
-                try
+                using (HttpWebResponse resp = await SendWithTrustedRedirectsAsync(url, null, proxy, 20000, 30000, ct))
+                using (Stream respStream = resp.GetResponseStream())
+                using (FileStream outStream = new FileStream(destinationPath, FileMode.CreateNew, FileAccess.Write, FileShare.None, 16384, true))
                 {
-                    using (WebResponse resp = await req.GetResponseAsync())
-                    using (Stream respStream = resp.GetResponseStream())
-                    using (FileStream outStream = new FileStream(destinationPath, FileMode.Create, FileAccess.Write, FileShare.None, 16384, true))
+                    long total = resp.ContentLength > 0 ? resp.ContentLength : fallbackTotalBytes;
+                    long downloaded = 0;
+                    byte[] buffer = new byte[16384];
+                    DateTime lastReport = DateTime.MinValue;
+
+                    while (true)
                     {
-                        long total = resp.ContentLength > 0 ? resp.ContentLength : fallbackTotalBytes;
-                        long downloaded = 0;
-                        byte[] buffer = new byte[16384];
-                        DateTime lastReport = DateTime.MinValue;
+                        ct.ThrowIfCancellationRequested();
+                        int read = await respStream.ReadAsync(buffer, 0, buffer.Length, ct);
+                        if (read <= 0) break;
+                        await outStream.WriteAsync(buffer, 0, read, ct);
+                        downloaded += read;
 
-                        while (true)
+                        DateTime now = DateTime.UtcNow;
+                        if (onProgress != null && (now - lastReport).TotalMilliseconds >= 120)
                         {
-                            ct.ThrowIfCancellationRequested();
-                            int read = await respStream.ReadAsync(buffer, 0, buffer.Length, ct);
-                            if (read <= 0) break;
-                            await outStream.WriteAsync(buffer, 0, read, ct);
-                            downloaded += read;
-
-                            DateTime now = DateTime.UtcNow;
-                            if (onProgress != null && (now - lastReport).TotalMilliseconds >= 120)
-                            {
-                                lastReport = now;
-                                double pct = total > 0 ? Math.Min(1.0, (double)downloaded / total) : 0.0;
-                                onProgress(pct, downloaded, total);
-                            }
+                            lastReport = now;
+                            double pct = total > 0 ? Math.Min(1.0, (double)downloaded / total) : 0.0;
+                            onProgress(pct, downloaded, total);
                         }
-
-                        if (onProgress != null)
-                        {
-                            onProgress(1.0, downloaded, total > 0 ? total : downloaded);
-                        }
-                        return true;
                     }
+
+                    if (onProgress != null)
+                    {
+                        onProgress(1.0, downloaded, total > 0 ? total : downloaded);
+                    }
+                    return true;
                 }
-                catch (WebException ex)
+            }
+            catch (WebException ex)
+            {
+                if (ct.IsCancellationRequested)
                 {
-                    if (ct.IsCancellationRequested)
-                    {
-                        throw new OperationCanceledException(ct);
-                    }
-                    throw new InvalidOperationException("下载失败：" + ex.Message);
+                    throw new OperationCanceledException(ct);
                 }
+                throw new InvalidOperationException("下载失败：" + ex.Message);
             }
         }
 
@@ -2924,12 +3263,15 @@ namespace ProxyLauncher
 
             string targetDir = Path.GetDirectoryName(targetExePath);
             bool writable = CanWriteToDirectory(targetDir);
+            bool wasElevated = Win32Interop.IsRunningAsAdmin();
+            bool deElevateAfterUpdate = !writable && !wasElevated;
             string args = string.Format(
                 CultureInfo.InvariantCulture,
-                "--apply-update {0} --wait-pid {1} --prev-version {2}",
+                "--apply-update {0} --wait-pid {1} --prev-version {2}{3}",
                 ProxyURLParser.QuoteWindowsArg(targetExePath),
                 currentPid,
-                ProxyURLParser.QuoteWindowsArg(previousVersion ?? ""));
+                ProxyURLParser.QuoteWindowsArg(previousVersion ?? ""),
+                deElevateAfterUpdate ? " --de-elevate" : "");
 
             try
             {
@@ -2970,6 +3312,11 @@ namespace ProxyLauncher
         }
 
         public static int RunApplyUpdate(string targetExePath, int waitPid, string previousVersion)
+        {
+            return RunApplyUpdate(targetExePath, waitPid, previousVersion, false);
+        }
+
+        public static int RunApplyUpdate(string targetExePath, int waitPid, string previousVersion, bool deElevateAfterUpdate)
         {
             string currentTempExe = AppInstaller.CurrentExePath;
             string stdTarget = ProxyURLParser.StandardizePath(targetExePath);
@@ -3067,19 +3414,14 @@ namespace ProxyLauncher
                     try { AppInstaller.RegisterUninstallEntry(stdTarget); } catch { }
                 }
 
-                // 5. Relaunch updated binary (preserving current privilege token) and clean up temp exe
+                // 5. Relaunch updated binary (preserving original privilege level) and clean up temp exe
                 string relaunchArgs = string.Format(
                     CultureInfo.InvariantCulture,
                     "--elevated-handoff --cleanup-update {0} --updated-from {1}",
                     ProxyURLParser.QuoteWindowsArg(currentTempExe),
                     ProxyURLParser.QuoteWindowsArg(previousVersion ?? ""));
 
-                ProcessStartInfo relaunchPsi = new ProcessStartInfo();
-                relaunchPsi.FileName = stdTarget;
-                relaunchPsi.Arguments = relaunchArgs;
-                relaunchPsi.WorkingDirectory = string.IsNullOrEmpty(targetDir) ? "" : targetDir;
-                relaunchPsi.UseShellExecute = false;
-                Process.Start(relaunchPsi);
+                RelaunchAfterUpdate(stdTarget, relaunchArgs, targetDir, deElevateAfterUpdate);
                 return 0;
             }
             catch (Exception ex)
@@ -3109,12 +3451,7 @@ namespace ProxyLauncher
                 {
                     if (File.Exists(stdTarget))
                     {
-                        ProcessStartInfo fallbackPsi = new ProcessStartInfo();
-                        fallbackPsi.FileName = stdTarget;
-                        fallbackPsi.Arguments = "--elevated-handoff";
-                        fallbackPsi.WorkingDirectory = string.IsNullOrEmpty(targetDir) ? "" : targetDir;
-                        fallbackPsi.UseShellExecute = false;
-                        Process.Start(fallbackPsi);
+                        RelaunchAfterUpdate(stdTarget, "--elevated-handoff", targetDir, deElevateAfterUpdate);
                     }
                 }
                 catch { }
@@ -3122,15 +3459,72 @@ namespace ProxyLauncher
             }
         }
 
+        private static void RelaunchAfterUpdate(string targetExePath, string args, string workingDir, bool deElevate)
+        {
+            if (deElevate && Win32Interop.IsRunningAsAdmin())
+            {
+                string deElevArgs = string.IsNullOrWhiteSpace(args)
+                    ? "--no-auto-elevate"
+                    : (args + " --no-auto-elevate");
+                Dictionary<string, string> env = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                IDictionary curEnv = Environment.GetEnvironmentVariables();
+                foreach (DictionaryEntry de in curEnv)
+                {
+                    if (de.Key != null)
+                    {
+                        env[de.Key.ToString()] = de.Value == null ? "" : de.Value.ToString();
+                    }
+                }
+                string deElevErr;
+                if (Win32Interop.TryLaunchDeElevated(targetExePath, deElevArgs, workingDir, env, out deElevErr))
+                {
+                    return;
+                }
+            }
+
+            ProcessStartInfo relaunchPsi = new ProcessStartInfo();
+            relaunchPsi.FileName = targetExePath;
+            relaunchPsi.Arguments = args ?? "";
+            relaunchPsi.WorkingDirectory = string.IsNullOrEmpty(workingDir) ? "" : workingDir;
+            relaunchPsi.UseShellExecute = false;
+            Process.Start(relaunchPsi);
+        }
+
         public static void ScheduleTempCleanup(string tempExePath)
         {
             if (string.IsNullOrWhiteSpace(tempExePath)) return;
-            string expectedRoot = ProxyURLParser.StandardizePath(Path.Combine(Path.GetTempPath(), "ProxyLauncher-update"));
+            string tempRoot = ProxyURLParser.StandardizePath(Path.GetTempPath());
             string stdFile = ProxyURLParser.StandardizePath(tempExePath);
-            if (!stdFile.StartsWith(expectedRoot + "\\", StringComparison.OrdinalIgnoreCase))
+            string parentDir;
+            try
+            {
+                parentDir = ProxyURLParser.StandardizePath(Path.GetDirectoryName(stdFile));
+            }
+            catch
             {
                 return;
             }
+            if (string.IsNullOrEmpty(parentDir)) return;
+
+            string parentName = Path.GetFileName(parentDir) ?? "";
+            string grandParent;
+            try
+            {
+                grandParent = ProxyURLParser.StandardizePath(Path.GetDirectoryName(parentDir));
+            }
+            catch
+            {
+                return;
+            }
+            bool isExpectedDir = string.Equals(grandParent, tempRoot, StringComparison.OrdinalIgnoreCase)
+                && (string.Equals(parentName, "ProxyLauncher-update", StringComparison.OrdinalIgnoreCase)
+                    || parentName.StartsWith("ProxyLauncher-update-", StringComparison.OrdinalIgnoreCase));
+            if (!isExpectedDir)
+            {
+                return;
+            }
+
+            bool removeParentDir = parentName.StartsWith("ProxyLauncher-update-", StringComparison.OrdinalIgnoreCase);
 
             Task.Run(async delegate()
             {
@@ -3140,7 +3534,14 @@ namespace ProxyLauncher
                     try
                     {
                         if (File.Exists(stdFile)) File.Delete(stdFile);
-                        if (!File.Exists(stdFile)) break;
+                        if (!File.Exists(stdFile))
+                        {
+                            if (removeParentDir && Directory.Exists(parentDir))
+                            {
+                                try { Directory.Delete(parentDir, false); } catch { }
+                            }
+                            break;
+                        }
                     }
                     catch { }
                 }

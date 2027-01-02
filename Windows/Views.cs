@@ -1,14 +1,18 @@
 using System;
 using System.Collections.Generic;
+using System.Collections.ObjectModel;
+using System.Text;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
+using System.Windows.Data;
 using System.Windows.Input;
 using System.Windows.Markup;
 using System.Windows.Media;
 using System.Windows.Media.Effects;
 using System.Windows.Media.Imaging;
 using System.Windows.Shapes;
+using System.Windows.Threading;
 
 namespace ProxyLauncher
 {
@@ -760,7 +764,7 @@ namespace ProxyLauncher
         {
             if (_vm.ActiveScreen.Kind == ActiveScreenKind.Logs && _activeLogsView != null)
             {
-                _activeLogsView.RefreshLogs();
+                _activeLogsView.ScheduleRefreshLogs();
             }
         }
 
@@ -768,7 +772,11 @@ namespace ProxyLauncher
         {
             _renderedScreenKind = _vm.ActiveScreen.Kind;
             _renderedAppDetailPath = _vm.ActiveScreen.AppPath;
-            _activeLogsView = null;
+            if (_activeLogsView != null)
+            {
+                _activeLogsView.StopRefreshTimer();
+                _activeLogsView = null;
+            }
 
             switch (_vm.ActiveScreen.Kind)
             {
@@ -2678,17 +2686,45 @@ namespace ProxyLauncher
 
     internal sealed class LogsScreenView : DockPanel
     {
+        private const int MaxVisibleLogs = 200;
+
+        private sealed class LogRowItem
+        {
+            public ProxyBridgeLogLine Source { get; set; }
+            public string Timestamp { get; set; }
+            public string DisplayText { get; set; }
+            public Brush TextBrush { get; set; }
+        }
+
         private readonly AppViewModel _vm;
         private readonly ThemePalette _palette;
         private readonly TextBlock _countText;
-        private readonly Border _listHost;
+        private readonly ListBox _listBox;
+        private readonly TextBlock _emptyState;
+        private readonly ObservableCollection<LogRowItem> _items = new ObservableCollection<LogRowItem>();
+        private readonly DispatcherTimer _refreshTimer;
         private bool _onlyProxied = true;
+        private bool _lastFilterOnlyProxied = true;
+        private ProxyBridgeLogLine _lastTopSource;
+        private int _lastFilteredCount = -1;
 
         public LogsScreenView(AppViewModel vm, ThemePalette pal)
         {
             _vm = vm;
             _palette = pal;
             LastChildFill = true;
+
+            _refreshTimer = new DispatcherTimer(DispatcherPriority.Background, Dispatcher);
+            _refreshTimer.Interval = TimeSpan.FromMilliseconds(200);
+            _refreshTimer.Tick += delegate(object s, EventArgs e)
+            {
+                _refreshTimer.Stop();
+                RefreshLogsNow(false);
+            };
+            Unloaded += delegate(object s, RoutedEventArgs e)
+            {
+                StopRefreshTimer();
+            };
 
             Grid header = new Grid { Margin = new Thickness(12, 10, 12, 9) };
             header.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
@@ -2712,7 +2748,11 @@ namespace ProxyLauncher
             Grid.SetColumn(title, 1);
             header.Children.Add(title);
 
-            Border clearBtn = UIFactory.CreateTextButton("清空", pal, delegate() { _vm.ClearPBLogs(); }, 11.5, false, false, false, null);
+            Border clearBtn = UIFactory.CreateTextButton("清空", pal, delegate()
+            {
+                _vm.ClearPBLogs();
+                RefreshLogsNow(true);
+            }, 11.5, false, false, false, null);
             Grid.SetColumn(clearBtn, 2);
             header.Children.Add(clearBtn);
 
@@ -2737,7 +2777,7 @@ namespace ProxyLauncher
             StackPanel onlyCheck = UIFactory.CreateStyledCheckbox("仅看代理", _onlyProxied, pal, delegate(bool v)
             {
                 _onlyProxied = v;
-                RefreshLogs();
+                RefreshLogsNow(true);
             });
             sub.Children.Add(onlyCheck);
 
@@ -2748,77 +2788,288 @@ namespace ProxyLauncher
             DockPanel.SetDock(d2, Dock.Top);
             Children.Add(d2);
 
-            _listHost = new Border();
-            Children.Add(_listHost);
+            _listBox = CreateVirtualizedListBox(pal);
+            _listBox.ItemsSource = _items;
 
-            RefreshLogs();
+            _emptyState = new TextBlock
+            {
+                Text = "暂无代理连接记录",
+                FontFamily = UIFactory.UiFont,
+                FontSize = 12,
+                Foreground = pal.SecondaryText,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+                Visibility = Visibility.Collapsed
+            };
+
+            Grid contentGrid = new Grid();
+            contentGrid.Children.Add(_listBox);
+            contentGrid.Children.Add(_emptyState);
+            Children.Add(contentGrid);
+
+            RefreshLogsNow(true);
+        }
+
+        private ListBox CreateVirtualizedListBox(ThemePalette pal)
+        {
+            ListBox lb = new ListBox
+            {
+                Background = Brushes.Transparent,
+                BorderThickness = new Thickness(0),
+                Padding = new Thickness(12, 6, 12, 6),
+                SelectionMode = SelectionMode.Single,
+                HorizontalContentAlignment = HorizontalAlignment.Stretch
+            };
+
+            ScrollViewer.SetHorizontalScrollBarVisibility(lb, ScrollBarVisibility.Disabled);
+            ScrollViewer.SetVerticalScrollBarVisibility(lb, ScrollBarVisibility.Auto);
+            ScrollViewer.SetCanContentScroll(lb, true);
+            VirtualizingStackPanel.SetIsVirtualizing(lb, true);
+            VirtualizingStackPanel.SetVirtualizationMode(lb, VirtualizationMode.Recycling);
+
+            // Lightweight row template using TextBlock (instead of heavy TextBox per row)
+            FrameworkElementFactory rootStack = new FrameworkElementFactory(typeof(StackPanel));
+            rootStack.SetValue(StackPanel.OrientationProperty, Orientation.Vertical);
+            rootStack.SetValue(FrameworkElement.MarginProperty, new Thickness(0, 2, 0, 2));
+
+            FrameworkElementFactory tsFactory = new FrameworkElementFactory(typeof(TextBlock));
+            tsFactory.SetBinding(TextBlock.TextProperty, new Binding("Timestamp"));
+            tsFactory.SetValue(TextBlock.FontFamilyProperty, UIFactory.MonoFont);
+            tsFactory.SetValue(TextBlock.FontSizeProperty, 9.5);
+            tsFactory.SetValue(TextBlock.ForegroundProperty, pal.SecondaryText);
+            rootStack.AppendChild(tsFactory);
+
+            FrameworkElementFactory msgFactory = new FrameworkElementFactory(typeof(TextBlock));
+            msgFactory.SetBinding(TextBlock.TextProperty, new Binding("DisplayText"));
+            msgFactory.SetBinding(TextBlock.ForegroundProperty, new Binding("TextBrush"));
+            msgFactory.SetValue(TextBlock.FontFamilyProperty, UIFactory.MonoFont);
+            msgFactory.SetValue(TextBlock.FontSizeProperty, 10.5);
+            msgFactory.SetValue(TextBlock.TextWrappingProperty, TextWrapping.Wrap);
+            msgFactory.SetValue(FrameworkElement.MarginProperty, new Thickness(0, 1, 0, 3));
+            rootStack.AppendChild(msgFactory);
+
+            FrameworkElementFactory divFactory = new FrameworkElementFactory(typeof(Border));
+            divFactory.SetValue(FrameworkElement.HeightProperty, 1.0);
+            divFactory.SetValue(Border.BackgroundProperty, pal.DividerBrush);
+            divFactory.SetValue(UIElement.OpacityProperty, 0.5);
+            divFactory.SetValue(UIElement.SnapsToDevicePixelsProperty, true);
+            rootStack.AppendChild(divFactory);
+
+            DataTemplate itemTpl = new DataTemplate { VisualTree = rootStack };
+            lb.ItemTemplate = itemTpl;
+
+            // Clean container style without classic blue selection box
+            Style itemStyle = new Style(typeof(ListBoxItem));
+            itemStyle.Setters.Add(new Setter(Control.PaddingProperty, new Thickness(4, 2, 4, 2)));
+            itemStyle.Setters.Add(new Setter(FrameworkElement.MarginProperty, new Thickness(0)));
+            itemStyle.Setters.Add(new Setter(Control.BorderThicknessProperty, new Thickness(0)));
+            itemStyle.Setters.Add(new Setter(Control.BackgroundProperty, Brushes.Transparent));
+            itemStyle.Setters.Add(new Setter(Control.HorizontalContentAlignmentProperty, HorizontalAlignment.Stretch));
+            itemStyle.Setters.Add(new Setter(FrameworkElement.FocusVisualStyleProperty, null));
+
+            FrameworkElementFactory bdFactory = new FrameworkElementFactory(typeof(Border));
+            bdFactory.SetValue(Border.CornerRadiusProperty, new CornerRadius(5));
+            bdFactory.SetValue(Border.BackgroundProperty, new TemplateBindingExtension(Control.BackgroundProperty));
+            bdFactory.SetValue(Border.PaddingProperty, new TemplateBindingExtension(Control.PaddingProperty));
+            FrameworkElementFactory cpFactory = new FrameworkElementFactory(typeof(ContentPresenter));
+            bdFactory.AppendChild(cpFactory);
+            ControlTemplate containerTpl = new ControlTemplate(typeof(ListBoxItem)) { VisualTree = bdFactory };
+            itemStyle.Setters.Add(new Setter(Control.TemplateProperty, containerTpl));
+
+            Trigger hoverTrig = new Trigger { Property = UIElement.IsMouseOverProperty, Value = true };
+            hoverTrig.Setters.Add(new Setter(Control.BackgroundProperty, pal.SubtleBg));
+            itemStyle.Triggers.Add(hoverTrig);
+
+            Trigger selTrig = new Trigger { Property = ListBoxItem.IsSelectedProperty, Value = true };
+            selTrig.Setters.Add(new Setter(Control.BackgroundProperty, pal.HoverTileBg));
+            itemStyle.Triggers.Add(selTrig);
+
+            lb.ItemContainerStyle = itemStyle;
+
+            // Support Ctrl+C and right-click copy on selected log row
+            lb.PreviewKeyDown += delegate(object s, KeyEventArgs e)
+            {
+                if (e.Key == Key.C && (Keyboard.Modifiers & ModifierKeys.Control) == ModifierKeys.Control)
+                {
+                    CopySelectedLog(lb);
+                    e.Handled = true;
+                }
+            };
+
+            ContextMenu ctx = new ContextMenu();
+            MenuItem copySelectedItem = new MenuItem { Header = "复制选中日志 (Ctrl+C)" };
+            copySelectedItem.Click += delegate(object s, RoutedEventArgs e) { CopySelectedLog(lb); };
+            ctx.Items.Add(copySelectedItem);
+
+            MenuItem copyAllItem = new MenuItem { Header = "复制当前显示日志" };
+            copyAllItem.Click += delegate(object s, RoutedEventArgs e) { CopyAllVisibleLogs(); };
+            ctx.Items.Add(copyAllItem);
+            lb.ContextMenu = ctx;
+
+            return lb;
+        }
+
+        private void CopySelectedLog(ListBox lb)
+        {
+            LogRowItem row = lb.SelectedItem as LogRowItem;
+            if (row == null) return;
+            try
+            {
+                Clipboard.SetText(row.Timestamp + " " + row.DisplayText);
+            }
+            catch { }
+        }
+
+        private void CopyAllVisibleLogs()
+        {
+            if (_items.Count == 0) return;
+            StringBuilder sb = new StringBuilder();
+            for (int i = 0; i < _items.Count; i++)
+            {
+                sb.Append(_items[i].Timestamp).Append(' ').AppendLine(_items[i].DisplayText);
+            }
+            try
+            {
+                Clipboard.SetText(sb.ToString());
+            }
+            catch { }
+        }
+
+        public void StopRefreshTimer()
+        {
+            if (_refreshTimer != null && _refreshTimer.IsEnabled)
+            {
+                _refreshTimer.Stop();
+            }
+        }
+
+        public void ScheduleRefreshLogs()
+        {
+            if (_vm.PbLogs.Count == 0)
+            {
+                StopRefreshTimer();
+                RefreshLogsNow(true);
+                return;
+            }
+            if (!_refreshTimer.IsEnabled)
+            {
+                _refreshTimer.Start();
+            }
         }
 
         public void RefreshLogs()
         {
-            List<ProxyBridgeLogLine> filtered = new List<ProxyBridgeLogLine>();
-            for (int i = _vm.PbLogs.Count - 1; i >= 0; i--)
+            RefreshLogsNow(true);
+        }
+
+        private bool MatchesFilter(ProxyBridgeLogLine item)
+        {
+            if (item == null) return false;
+            if (_onlyProxied && item.Text.IndexOf("via direct", StringComparison.OrdinalIgnoreCase) >= 0)
             {
-                ProxyBridgeLogLine item = _vm.PbLogs[i];
-                if (_onlyProxied && item.Text.IndexOf("via direct", StringComparison.OrdinalIgnoreCase) >= 0)
+                return false;
+            }
+            return true;
+        }
+
+        private LogRowItem ToRowItem(ProxyBridgeLogLine item)
+        {
+            return new LogRowItem
+            {
+                Source = item,
+                Timestamp = item.Timestamp,
+                DisplayText = CleanText(item.Text),
+                TextBrush = LineColor(item)
+            };
+        }
+
+        private void RefreshLogsNow(bool forceRebuild)
+        {
+            List<ProxyBridgeLogLine> logs = _vm.PbLogs;
+            bool canIncremental = !forceRebuild
+                && _lastFilterOnlyProxied == _onlyProxied
+                && _items.Count > 0
+                && _lastTopSource != null;
+
+            if (canIncremental)
+            {
+                List<LogRowItem> newlyAdded = new List<LogRowItem>();
+                bool foundAnchor = false;
+                int totalFiltered = 0;
+
+                for (int i = logs.Count - 1; i >= 0; i--)
                 {
-                    continue;
+                    ProxyBridgeLogLine item = logs[i];
+                    if (!MatchesFilter(item)) continue;
+                    totalFiltered++;
+
+                    if (!foundAnchor)
+                    {
+                        if (ReferenceEquals(item, _lastTopSource))
+                        {
+                            foundAnchor = true;
+                        }
+                        else if (newlyAdded.Count < MaxVisibleLogs)
+                        {
+                            newlyAdded.Add(ToRowItem(item));
+                        }
+                    }
                 }
-                filtered.Add(item);
+
+                if (foundAnchor && newlyAdded.Count < MaxVisibleLogs)
+                {
+                    if (newlyAdded.Count > 0)
+                    {
+                        for (int i = newlyAdded.Count - 1; i >= 0; i--)
+                        {
+                            _items.Insert(0, newlyAdded[i]);
+                        }
+                        while (_items.Count > MaxVisibleLogs)
+                        {
+                            _items.RemoveAt(_items.Count - 1);
+                        }
+                        _lastTopSource = _items.Count > 0 ? _items[0].Source : null;
+                    }
+                    UpdateHeaderAndEmptyState(totalFiltered);
+                    return;
+                }
             }
 
-            _countText.Text = string.Format("最新在顶 · {0} 条", filtered.Count);
-
-            if (filtered.Count == 0)
+            // Full sync into persistent ObservableCollection (preserves ListBox & ScrollViewer)
+            List<LogRowItem> visible = new List<LogRowItem>(MaxVisibleLogs);
+            int filteredCount = 0;
+            for (int i = logs.Count - 1; i >= 0; i--)
             {
-                _listHost.Child = new TextBlock
+                ProxyBridgeLogLine item = logs[i];
+                if (!MatchesFilter(item)) continue;
+                filteredCount++;
+                if (visible.Count < MaxVisibleLogs)
                 {
-                    Text = "暂无代理连接记录",
-                    FontFamily = UIFactory.UiFont,
-                    FontSize = 12,
-                    Foreground = _palette.SecondaryText,
-                    HorizontalAlignment = HorizontalAlignment.Center,
-                    VerticalAlignment = VerticalAlignment.Center
-                };
-                return;
+                    visible.Add(ToRowItem(item));
+                }
             }
 
-            StackPanel stack = new StackPanel { Orientation = Orientation.Vertical, Margin = new Thickness(12, 8, 12, 8) };
-            int limit = Math.Min(filtered.Count, 200);
-            for (int i = 0; i < limit; i++)
+            _items.Clear();
+            for (int i = 0; i < visible.Count; i++)
             {
-                ProxyBridgeLogLine item = filtered[i];
-                StackPanel row = new StackPanel { Margin = new Thickness(0, 2, 0, 3) };
-                row.Children.Add(new TextBlock
-                {
-                    Text = item.Timestamp,
-                    FontFamily = UIFactory.MonoFont,
-                    FontSize = 9.5,
-                    Foreground = _palette.SecondaryText
-                });
+                _items.Add(visible[i]);
+            }
+            _lastFilterOnlyProxied = _onlyProxied;
+            _lastTopSource = _items.Count > 0 ? _items[0].Source : null;
+            UpdateHeaderAndEmptyState(filteredCount);
+        }
 
-                TextBox lineText = new TextBox
-                {
-                    Text = CleanText(item.Text),
-                    FontFamily = UIFactory.MonoFont,
-                    FontSize = 10.5,
-                    Foreground = LineColor(item),
-                    Background = Brushes.Transparent,
-                    BorderThickness = new Thickness(0),
-                    IsReadOnly = true,
-                    TextWrapping = TextWrapping.Wrap,
-                    Padding = new Thickness(0)
-                };
-                row.Children.Add(lineText);
-                stack.Children.Add(row);
-
-                Border div = UIFactory.Divider(_palette);
-                div.Opacity = 0.5;
-                div.Margin = new Thickness(0, 2, 0, 2);
-                stack.Children.Add(div);
+        private void UpdateHeaderAndEmptyState(int filteredCount)
+        {
+            if (filteredCount != _lastFilteredCount)
+            {
+                _lastFilteredCount = filteredCount;
+                _countText.Text = string.Format("最新在顶 · {0} 条", filteredCount);
             }
 
-            _listHost.Child = UIFactory.CreateScrollViewer(stack);
+            bool empty = filteredCount == 0;
+            _emptyState.Visibility = empty ? Visibility.Visible : Visibility.Collapsed;
+            _listBox.Visibility = empty ? Visibility.Collapsed : Visibility.Visible;
         }
 
         private static string CleanText(string raw)

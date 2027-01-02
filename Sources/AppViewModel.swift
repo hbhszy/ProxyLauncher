@@ -846,24 +846,6 @@ final class AppViewModel: ObservableObject {
         refreshApps()
     }
 
-    func removeCustomApp(_ entry: AppEntry) {
-        let wasPBSelected = config.proxyBridgeAppPaths.contains(entry.path)
-        config.customAppPaths.removeAll { $0 == entry.path }
-        config.pinnedPaths.removeAll { $0 == entry.path }
-        config.proxyBridgeAppPaths.removeAll { $0 == entry.path }
-        config.perAppConfigs.removeValue(forKey: entry.path)
-        config.usageHistory.removeValue(forKey: entry.path)
-        saveConfig()
-        if case let .appDetail(p) = activeScreen, p == entry.path {
-            activeScreen = .apps
-        }
-        refreshApps()
-        if wasPBSelected && config.proxyBridgeEnabled {
-            scheduleProxyBridgeReload()
-        }
-        showToast(.info, "已从列表移除 \(entry.name)")
-    }
-
     func pickCustomApp() {
         let openPanelAction = { [weak self] in
             guard let self else { return }

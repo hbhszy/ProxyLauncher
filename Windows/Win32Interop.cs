@@ -878,6 +878,95 @@ namespace ProxyLauncher
             return bmp;
         }
 
+        // ── Win32 IPv4 Routing Table (iphlpapi.dll) ──────────────────────────
+
+        public sealed class Ipv4RouteEntry
+        {
+            public uint Dest;
+            public uint Mask;
+            public uint IfIndex;
+            public uint Metric;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct MIB_IPFORWARDROW
+        {
+            public uint dwForwardDest;
+            public uint dwForwardMask;
+            public uint dwForwardPolicy;
+            public uint dwForwardNextHop;
+            public uint dwForwardIfIndex;
+            public uint dwForwardType;
+            public uint dwForwardProto;
+            public uint dwForwardAge;
+            public uint dwForwardNextHopAS;
+            public uint dwForwardMetric1;
+            public uint dwForwardMetric2;
+            public uint dwForwardMetric3;
+            public uint dwForwardMetric4;
+            public uint dwForwardMetric5;
+        }
+
+        [DllImport("iphlpapi.dll", SetLastError = true)]
+        private static extern int GetIpForwardTable(IntPtr pIpForwardTable, ref int pdwSize, bool bOrder);
+
+        public static List<Ipv4RouteEntry> SnapshotIpv4Routes()
+        {
+            List<Ipv4RouteEntry> result = new List<Ipv4RouteEntry>();
+            int size = 0;
+            int ret = GetIpForwardTable(IntPtr.Zero, ref size, false);
+            if (size <= 0 || (ret != 0 && ret != 122))
+            {
+                return result;
+            }
+
+            for (int attempt = 0; attempt < 2; attempt++)
+            {
+                IntPtr buf = Marshal.AllocHGlobal(size);
+                try
+                {
+                    ret = GetIpForwardTable(buf, ref size, false);
+                    if (ret == 122 && size > 0)
+                    {
+                        continue;
+                    }
+                    if (ret != 0)
+                    {
+                        return result;
+                    }
+
+                    int count = Marshal.ReadInt32(buf);
+                    if (count <= 0) return result;
+                    int rowSize = Marshal.SizeOf(typeof(MIB_IPFORWARDROW));
+                    if (4 + count * rowSize > size) return result;
+
+                    IntPtr rowPtr = new IntPtr(buf.ToInt64() + 4);
+                    for (int i = 0; i < count; i++)
+                    {
+                        MIB_IPFORWARDROW row = (MIB_IPFORWARDROW)Marshal.PtrToStructure(rowPtr, typeof(MIB_IPFORWARDROW));
+                        rowPtr = new IntPtr(rowPtr.ToInt64() + rowSize);
+
+                        Ipv4RouteEntry entry = new Ipv4RouteEntry();
+                        entry.Dest = row.dwForwardDest;
+                        entry.Mask = row.dwForwardMask;
+                        entry.IfIndex = row.dwForwardIfIndex;
+                        entry.Metric = row.dwForwardMetric1;
+                        result.Add(entry);
+                    }
+                    return result;
+                }
+                catch
+                {
+                    return result;
+                }
+                finally
+                {
+                    Marshal.FreeHGlobal(buf);
+                }
+            }
+            return result;
+        }
+
         public static BitmapSource CreateGrayscalePreservingAlpha(BitmapSource source)
         {
             if (source == null) return null;

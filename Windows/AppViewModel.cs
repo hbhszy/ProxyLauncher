@@ -46,6 +46,7 @@ namespace ProxyLauncher
         private int _scanGeneration;
         private bool _isModalDialogOpen;
         private bool _disposed;
+        private DateTime _lastSaveErrorWarnUtc = DateTime.MinValue;
 
         public ProxyConfig Config { get; private set; }
         public List<AppEntry> Apps { get; private set; }
@@ -150,6 +151,14 @@ namespace ProxyLauncher
                 });
             };
 
+            _pbController.WarningRaised += delegate(string warn)
+            {
+                RunOnUI(delegate()
+                {
+                    ShowToast(ToastKind.Warning, warn);
+                });
+            };
+
             _pbController.LogAppended += delegate(ProxyBridgeLogLine line)
             {
                 RunOnUI(delegate()
@@ -203,9 +212,13 @@ namespace ProxyLauncher
                 {
                     RunOnUI(delegate() { HandleTunDetectionResult(initialTun, true); });
                 }
-                else if (IsProxyBridgeInstalled && Config.ProxyBridgeEnabled && IsAdmin)
+                else
                 {
-                    await ApplyProxyBridgeNowAsync();
+                    ProxyBridgeApplySnapshot snap = await CaptureProxyBridgeSnapshotAsync();
+                    if (snap != null && snap.IsInstalled && snap.Config.ProxyBridgeEnabled && snap.IsAdmin)
+                    {
+                        await _pbController.ApplyAsync(snap.Config, snap.SelectedApps);
+                    }
                 }
             });
 
@@ -1423,32 +1436,83 @@ namespace ProxyLauncher
             }
         }
 
+        private sealed class ProxyBridgeApplySnapshot
+        {
+            public bool IsInstalled;
+            public bool IsAdmin;
+            public ProxyConfig Config;
+            public List<AppEntry> SelectedApps;
+        }
+
+        private Task<ProxyBridgeApplySnapshot> CaptureProxyBridgeSnapshotAsync()
+        {
+            Func<ProxyBridgeApplySnapshot> capture = delegate()
+            {
+                if (_disposed) return null;
+                ProxyConfig cfgCopy = Config.Clone();
+                List<AppEntry> selected = new List<AppEntry>();
+                HashSet<string> pbSet = new HashSet<string>(cfgCopy.ProxyBridgeAppPaths, StringComparer.OrdinalIgnoreCase);
+                for (int i = 0; i < Apps.Count; i++)
+                {
+                    if (pbSet.Contains(Apps[i].Path)) selected.Add(Apps[i].Clone());
+                }
+                ProxyBridgeApplySnapshot snap = new ProxyBridgeApplySnapshot();
+                snap.IsInstalled = IsProxyBridgeInstalled;
+                snap.IsAdmin = IsAdmin;
+                snap.Config = cfgCopy;
+                snap.SelectedApps = selected;
+                return snap;
+            };
+
+            if (_dispatcher.CheckAccess())
+            {
+                return Task.FromResult(capture());
+            }
+
+            if (_disposed || _dispatcher.HasShutdownStarted || _dispatcher.HasShutdownFinished)
+            {
+                return Task.FromResult<ProxyBridgeApplySnapshot>(null);
+            }
+
+            TaskCompletionSource<ProxyBridgeApplySnapshot> tcs = new TaskCompletionSource<ProxyBridgeApplySnapshot>();
+            try
+            {
+                DispatcherOperation op = _dispatcher.BeginInvoke(new Action(delegate()
+                {
+                    try { tcs.TrySetResult(capture()); }
+                    catch { tcs.TrySetResult(null); }
+                }));
+                op.Aborted += delegate(object s, EventArgs e) { tcs.TrySetResult(null); };
+            }
+            catch
+            {
+                tcs.TrySetResult(null);
+            }
+            return tcs.Task;
+        }
+
         public async Task ApplyProxyBridgeNowAsync()
         {
-            if (!IsProxyBridgeInstalled)
+            ProxyBridgeApplySnapshot snap = await CaptureProxyBridgeSnapshotAsync();
+            if (snap == null) return;
+
+            if (!snap.IsInstalled)
             {
                 RunOnUI(delegate() { PbState = ProxyBridgeEngineState.NotInstalled(); NotifyStateChanged(); });
                 return;
             }
-            if (!Config.ProxyBridgeEnabled)
+            if (!snap.Config.ProxyBridgeEnabled)
             {
                 await _pbController.StopAsync();
                 return;
             }
-            if (!IsAdmin)
+            if (!snap.IsAdmin)
             {
                 RunOnUI(delegate() { PbState = ProxyBridgeEngineState.NeedAdmin(); NotifyStateChanged(); NotifyPreferredSize(); });
                 return;
             }
 
-            List<AppEntry> selected = new List<AppEntry>();
-            HashSet<string> pbSet = new HashSet<string>(Config.ProxyBridgeAppPaths, StringComparer.OrdinalIgnoreCase);
-            for (int i = 0; i < Apps.Count; i++)
-            {
-                if (pbSet.Contains(Apps[i].Path)) selected.Add(Apps[i]);
-            }
-
-            await _pbController.ApplyAsync(Config, selected);
+            await _pbController.ApplyAsync(snap.Config, snap.SelectedApps);
         }
 
         public void ClearPBLogs()
@@ -1469,9 +1533,10 @@ namespace ProxyLauncher
             }
 
             string json;
+            int droppedCustomProxyApps = 0;
             try
             {
-                json = ProxyBridgeController.BuildProfileJson(Config, selected);
+                json = ProxyBridgeController.BuildProfileJson(Config, selected, out droppedCustomProxyApps);
             }
             catch
             {
@@ -1491,7 +1556,16 @@ namespace ProxyLauncher
                     try
                     {
                         File.WriteAllText(dlg.FileName, json, new UTF8Encoding(false));
-                        ShowToast(ToastKind.Success, "已导出配置到 " + Path.GetFileName(dlg.FileName));
+                        if (droppedCustomProxyApps > 0)
+                        {
+                            ShowToast(
+                                ToastKind.Warning,
+                                string.Format("已导出配置，但自定义代理超出 32 上限，{0} 个应用已回退默认代理", droppedCustomProxyApps));
+                        }
+                        else
+                        {
+                            ShowToast(ToastKind.Success, "已导出配置到 " + Path.GetFileName(dlg.FileName));
+                        }
                     }
                     catch (Exception ex)
                     {
@@ -1771,7 +1845,15 @@ namespace ProxyLauncher
 
         public void SaveConfig()
         {
-            _store.Save(Config);
+            if (!_store.Save(Config) && !string.IsNullOrEmpty(_store.LastError))
+            {
+                DateTime now = DateTime.UtcNow;
+                if ((now - _lastSaveErrorWarnUtc).TotalSeconds >= 10.0)
+                {
+                    _lastSaveErrorWarnUtc = now;
+                    ShowToast(ToastKind.Warning, "配置保存失败：" + _store.LastError);
+                }
+            }
         }
 
         // ── Update Check & Auto-Update ───────────────────────────────────────
@@ -1974,7 +2056,7 @@ namespace ProxyLauncher
 
                     if (_disposed || cts.IsCancellationRequested)
                     {
-                        try { if (File.Exists(downloadedExe)) File.Delete(downloadedExe); } catch { }
+                        AppUpdater.ScheduleTempCleanup(downloadedExe);
                         return;
                     }
 
@@ -1998,7 +2080,7 @@ namespace ProxyLauncher
                         }
                         else
                         {
-                            try { if (File.Exists(downloadedExe)) File.Delete(downloadedExe); } catch { }
+                            AppUpdater.ScheduleTempCleanup(downloadedExe);
                             UpdateState = UpdateState.Error(installErr, release);
                             NotifyStateChanged();
                             ShowToast(ToastKind.Error, "启动更新失败：" + installErr);

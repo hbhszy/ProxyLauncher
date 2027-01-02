@@ -42,6 +42,11 @@ jobs:
           "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
+      - name: Run Windows unit tests
+        shell: pwsh
+        run: |
+          .\tests\run-windows-tests.ps1
+
       - name: Build Windows binary
         shell: pwsh
         run: |
@@ -93,6 +98,12 @@ jobs:
           fi
           echo "version=${VER}" >> "$GITHUB_OUTPUT"
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Run macOS unit tests
+        shell: bash
+        run: |
+          chmod +x tests/run-macos-tests.sh
+          ./tests/run-macos-tests.sh
 
       - name: Build macOS Universal app & DMG
         shell: bash
