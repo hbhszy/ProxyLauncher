@@ -1339,8 +1339,10 @@ enum CompanionDiscovery {
         // Branch A: Specific binary name -> filename rule (generalizing version suffix if present)
         if normStem.count >= 5 && !genericCompanionNames.contains(normStem) {
             let ns = candExe as NSString
-            let rawStem = ns.deletingPathExtension
-            let ext = ns.pathExtension
+            let candidateExt = ns.pathExtension
+            let hasRealExt = !candidateExt.isEmpty && candidateExt.contains(where: { $0.isLetter })
+            let rawStem = hasRealExt ? ns.deletingPathExtension : candExe
+            let ext = hasRealExt ? candidateExt : ""
             let range = NSRange(location: 0, length: (rawStem as NSString).length)
             if let match = filenameVersionSuffixRegex.firstMatch(in: rawStem, options: [], range: range),
                match.numberOfRanges >= 2 {
