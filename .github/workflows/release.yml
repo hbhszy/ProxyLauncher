@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Version number (e.g. 1.2.1). Leave empty to use 1.2.1.'
+        description: 'Version number (e.g. 1.3.0). Leave empty to use 1.3.0.'
         required: false
-        default: '1.2.1'
+        default: '1.3.0'
       publish_release:
         description: 'Create or update GitHub Release for this build'
         type: boolean
@@ -36,7 +36,7 @@ jobs:
             $ver = $tag.TrimStart('v', 'V')
           } else {
             $ver = "${{ inputs.version }}".Trim().TrimStart('v', 'V')
-            if ([string]::IsNullOrWhiteSpace($ver)) { $ver = "1.2.1" }
+            if ([string]::IsNullOrWhiteSpace($ver)) { $ver = "1.3.0" }
             $tag = "v$ver"
           }
           "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
@@ -93,7 +93,7 @@ jobs:
             VER="${{ inputs.version }}"
             VER="${VER#v}"
             VER="${VER#V}"
-            VER="${VER:-1.2.1}"
+            VER="${VER:-1.3.0}"
             TAG="v${VER}"
           fi
           echo "version=${VER}" >> "$GITHUB_OUTPUT"
@@ -165,7 +165,7 @@ jobs:
             VER="${{ inputs.version }}"
             VER="${VER#v}"
             VER="${VER#V}"
-            TAG="v${VER:-1.2.1}"
+            TAG="v${VER:-1.3.0}"
           fi
 
           GENERATED_NOTES="$(gh api "repos/${GH_REPO}/releases/generate-notes" \

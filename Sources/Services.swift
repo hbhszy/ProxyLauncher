@@ -1004,7 +1004,7 @@ enum AppUpdater {
         if let raw = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String, !raw.isEmpty {
             return normalizeVersion(raw)
         }
-        return "1.2.1"
+        return "1.3.0"
     }
 
     static func parseValidVersion(_ raw: String) -> String? {

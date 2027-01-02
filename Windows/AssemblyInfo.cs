@@ -6,6 +6,6 @@ using System.Runtime.Versioning;
 [assembly: AssemblyTitle("ProxyLauncher")]
 [assembly: AssemblyDescription("Minimalist Windows tray panel for per-app proxy routing via ProxyBridge")]
 [assembly: AssemblyProduct("ProxyLauncher")]
-[assembly: AssemblyVersion("1.2.1.0")]
-[assembly: AssemblyFileVersion("1.2.1.0")]
+[assembly: AssemblyVersion("1.3.0.0")]
+[assembly: AssemblyFileVersion("1.3.0.0")]
 [assembly: ComVisible(false)]
