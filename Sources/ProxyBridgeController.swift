@@ -245,50 +245,86 @@ final class ProxyBridgeController {
         findExecutablePath(customDir: "") != nil
     }
 
-    /// 为指定应用自动推导精准的 ProxyBridge 匹配模式（Bundle ID + 进程名 + 完整路径通配符）
+    /// 为指定应用自动推导精准的 ProxyBridge 匹配模式（兼容旧签名重载）
     static func autoProcessPatterns(for entry: AppEntry, extra: String = "") -> String {
+        autoProcessPatterns(for: entry, perApp: PerAppConfig(pbExtraPatterns: extra))
+    }
+
+    /// 为指定应用自动推导精准的 ProxyBridge 匹配模式：
+    /// 1) .app/* 通配符；2) Bundle ID；3) 主可执行文件名；4) 用户手写高优规则；
+    /// 5) 第 1 层静态伴生提取；6) 常见多进程生态补充；7) 第 2 层运行时自动发现规则。
+    static func autoProcessPatterns(for entry: AppEntry, perApp: PerAppConfig) -> String {
+        let ignoredSet = Set(
+            perApp.pbIgnoredPatterns
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+                .filter { !$0.isEmpty }
+        )
+
         var patterns: [String] = []
         var seen = Set<String>()
 
-        func add(_ raw: String) {
+        func add(_ raw: String, respectIgnored: Bool) {
             let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else { return }
             let key = trimmed.lowercased()
-            if !seen.contains(key) {
-                seen.insert(key)
+            if respectIgnored && ignoredSet.contains(key) { return }
+            if seen.insert(key).inserted {
                 patterns.append(trimmed)
             }
         }
 
         // 1. v4.1.3+ 完整路径通配符：覆盖整个 .app 内部所有 Helper / Renderer / PlugIns / language_server
-        add("\(entry.path)/*")
+        add("\(entry.path)/*", respectIgnored: false)
 
         // 2. Bundle Identifier 及子服务前缀通配（带点号边界，避免误匹配同前缀兄弟应用）
         if !entry.bundleId.isEmpty {
-            add(entry.bundleId)
-            add("\(entry.bundleId).*")
+            add(entry.bundleId, respectIgnored: false)
+            add("\(entry.bundleId).*", respectIgnored: false)
         }
 
         // 3. 主可执行文件名
         if !entry.executableName.isEmpty {
-            add(entry.executableName)
+            add(entry.executableName, respectIgnored: false)
         }
 
-        // 4. 常见多进程应用补充
+        // 4. 用户自定义的额外匹配项（最高用户优先级，不受忽略列表过滤）
+        for token in perApp.pbExtraPatterns.split(whereSeparator: { $0 == ";" || $0 == "," || $0.isNewline }) {
+            add(String(token), respectIgnored: false)
+        }
+
+        // 5. 第 1 层静态安装目录伴生提取（受忽略列表过滤）
+        for companionExe in CompanionDiscovery.scanBundledCompanionExeNames(for: entry) {
+            add(companionExe, respectIgnored: true)
+        }
+
+        // 6. 常见多进程应用补充（受忽略列表过滤）
         let lowerId = entry.bundleId.lowercased()
         let lowerName = entry.name.lowercased()
+        let lowerExe = entry.executableName.lowercased()
+        let bundleBase = URL(fileURLWithPath: entry.path).deletingPathExtension().lastPathComponent.lowercased()
+
         if entry.isAntigravity {
-            add("*/antigravity/*language_server*")
-            add("agy")
+            add("*/antigravity/*language_server*", respectIgnored: true)
+            add("agy", respectIgnored: true)
         } else if lowerId == "com.google.geminimacos" || lowerName == "gemini" {
-            add("GeminiAppLauncher")
+            add("GeminiAppLauncher", respectIgnored: true)
         } else if lowerId == "com.apple.safari" {
-            add("com.apple.WebKit.Networking")
+            add("com.apple.WebKit.Networking", respectIgnored: true)
+        } else if lowerId.contains("opencode") || lowerName.contains("opencode")
+            || lowerExe.contains("opencode") || bundleBase.contains("opencode") {
+            add("opencode-cli", respectIgnored: true)
+            add("opencode-pty", respectIgnored: true)
+            add("opencode-browser-engine", respectIgnored: true)
+        } else if lowerId.contains("codex") || lowerName.contains("codex")
+            || lowerExe.contains("codex") || bundleBase.contains("codex") {
+            add("*/.codex/*", respectIgnored: true)
+            add("codex", respectIgnored: true)
+            add("codex-*", respectIgnored: true)
         }
 
-        // 5. 用户自定义的额外匹配项
-        for token in extra.split(whereSeparator: { $0 == ";" || $0 == "," || $0.isNewline }) {
-            add(String(token))
+        // 7. 第 2 层运行时自动发现并持久化的伴生规则（受忽略列表过滤）
+        for autoPat in perApp.pbAutoPatterns {
+            add(autoPat, respectIgnored: true)
         }
 
         return patterns.joined(separator: "; ")
@@ -374,7 +410,7 @@ final class ProxyBridgeController {
             }
 
             let ruleId = String(format: "B2000001-0000-4000-8000-%012d", index + 1)
-            let patterns = autoProcessPatterns(for: entry, extra: perApp.pbExtraPatterns)
+            let patterns = autoProcessPatterns(for: entry, perApp: perApp)
 
             proxyRules.append([
                 "localId": ruleId,
@@ -616,6 +652,12 @@ final class ProxyBridgeController {
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             lastErrorLine = cleaned
         }
+    }
+
+    func appendExternalLog(_ text: String, isError: Bool = false) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        appendLog(trimmed, isError: isError)
     }
 
     private func appendLog(_ text: String, isError: Bool) {

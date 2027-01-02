@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography.X509Certificates;
 using System.Security.Principal;
 using System.Text;
 using System.Windows;
@@ -998,6 +999,611 @@ namespace ProxyLauncher
             {
                 return source;
             }
+        }
+
+        // ── Process Tree, Creation Time & Loopback TCP Snapshots ─────────────
+
+        public sealed class ProcessTreeEntry
+        {
+            public int Pid;
+            public int ParentPid;
+            public string ExeName;
+        }
+
+        public sealed class LoopbackTcpPair
+        {
+            public int PidA;
+            public int PortA;
+            public int PidB;
+            public int PortB;
+        }
+
+        public sealed class LoopbackTcpSnapshot
+        {
+            public Dictionary<int, HashSet<int>> ListenersByPort;
+            public List<LoopbackTcpPair> Pairs;
+
+            public LoopbackTcpSnapshot()
+            {
+                ListenersByPort = new Dictionary<int, HashSet<int>>();
+                Pairs = new List<LoopbackTcpPair>();
+            }
+        }
+
+        private const uint TH32CS_SNAPPROCESS = 0x00000002;
+        private const int AF_INET = 2;
+        private const int AF_INET6 = 23;
+        private const int TCP_TABLE_OWNER_PID_ALL = 5;
+        private const uint MIB_TCP_STATE_LISTEN = 2;
+        private const uint MIB_TCP_STATE_ESTAB = 5;
+        private const int ERROR_INSUFFICIENT_BUFFER = 122;
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        private struct PROCESSENTRY32W
+        {
+            public uint dwSize;
+            public uint cntUsage;
+            public uint th32ProcessID;
+            public IntPtr th32DefaultHeapID;
+            public uint th32ModuleID;
+            public uint cntThreads;
+            public uint th32ParentProcessID;
+            public int pcPriClassBase;
+            public uint dwFlags;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)]
+            public string szExeFile;
+        }
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern IntPtr CreateToolhelp32Snapshot(uint dwFlags, uint th32ProcessID);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern bool Process32FirstW(IntPtr hSnapshot, ref PROCESSENTRY32W lppe);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern bool Process32NextW(IntPtr hSnapshot, ref PROCESSENTRY32W lppe);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool GetProcessTimes(
+            IntPtr hProcess,
+            out long lpCreationTime,
+            out long lpExitTime,
+            out long lpKernelTime,
+            out long lpUserTime);
+
+        public static List<ProcessTreeEntry> SnapshotProcessTree()
+        {
+            List<ProcessTreeEntry> result = new List<ProcessTreeEntry>();
+            IntPtr hSnap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            if (hSnap == IntPtr.Zero || hSnap == new IntPtr(-1))
+            {
+                return result;
+            }
+
+            try
+            {
+                PROCESSENTRY32W entry = new PROCESSENTRY32W();
+                entry.dwSize = (uint)Marshal.SizeOf(typeof(PROCESSENTRY32W));
+                if (Process32FirstW(hSnap, ref entry))
+                {
+                    do
+                    {
+                        ProcessTreeEntry item = new ProcessTreeEntry();
+                        item.Pid = (int)entry.th32ProcessID;
+                        item.ParentPid = (int)entry.th32ParentProcessID;
+                        item.ExeName = entry.szExeFile ?? "";
+                        result.Add(item);
+                    }
+                    while (Process32NextW(hSnap, ref entry));
+                }
+            }
+            catch { }
+            finally
+            {
+                CloseHandle(hSnap);
+            }
+            return result;
+        }
+
+        public static long GetProcessCreationTimeUtcTicks(int pid)
+        {
+            if (pid <= 4) return 0;
+            IntPtr hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
+            if (hProc == IntPtr.Zero) return 0;
+            try
+            {
+                long createTime;
+                long exitTime;
+                long kernelTime;
+                long userTime;
+                if (GetProcessTimes(hProc, out createTime, out exitTime, out kernelTime, out userTime))
+                {
+                    return createTime;
+                }
+                return 0;
+            }
+            catch
+            {
+                return 0;
+            }
+            finally
+            {
+                CloseHandle(hProc);
+            }
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct MIB_TCPROW_OWNER_PID
+        {
+            public uint dwState;
+            public uint dwLocalAddr;
+            public uint dwLocalPort;
+            public uint dwRemoteAddr;
+            public uint dwRemotePort;
+            public uint dwOwningPid;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct MIB_TCP6ROW_OWNER_PID
+        {
+            [MarshalAs(UnmanagedType.ByValArray, SizeConst = 16)]
+            public byte[] ucLocalAddr;
+            public uint dwLocalScopeId;
+            public uint dwLocalPort;
+            [MarshalAs(UnmanagedType.ByValArray, SizeConst = 16)]
+            public byte[] ucRemoteAddr;
+            public uint dwRemoteScopeId;
+            public uint dwRemotePort;
+            public uint dwState;
+            public uint dwOwningPid;
+        }
+
+        [DllImport("iphlpapi.dll", SetLastError = true)]
+        private static extern uint GetExtendedTcpTable(
+            IntPtr pTcpTable,
+            ref int pdwSize,
+            bool bOrder,
+            int ulAf,
+            int TableClass,
+            uint Reserved);
+
+        private sealed class LoopbackEstabRow
+        {
+            public string LocalAddr;
+            public int LocalPort;
+            public string RemoteAddr;
+            public int RemotePort;
+            public int Pid;
+        }
+
+        private static int NetworkToHostPort(uint rawPort)
+        {
+            int p = (int)(rawPort & 0xFFFF);
+            return ((p & 0xFF) << 8) | ((p >> 8) & 0xFF);
+        }
+
+        private static string CanonicalLoopbackIpv4(uint addrNetworkOrder)
+        {
+            uint b0 = addrNetworkOrder & 0xFF;
+            if (b0 != 127) return null;
+            uint b1 = (addrNetworkOrder >> 8) & 0xFF;
+            uint b2 = (addrNetworkOrder >> 16) & 0xFF;
+            uint b3 = (addrNetworkOrder >> 24) & 0xFF;
+            return string.Format("v4:{0}.{1}.{2}.{3}", b0, b1, b2, b3);
+        }
+
+        private static string CanonicalLoopbackIpv6(byte[] addr)
+        {
+            if (addr == null || addr.Length < 16) return null;
+
+            bool isPureV6Loopback = true;
+            for (int i = 0; i < 15; i++)
+            {
+                if (addr[i] != 0)
+                {
+                    isPureV6Loopback = false;
+                    break;
+                }
+            }
+            if (isPureV6Loopback && addr[15] == 1)
+            {
+                return "v6:::1";
+            }
+
+            // Dual-stack IPv4-mapped IPv6 (::ffff:127.x.y.z) -> normalize to same canonical form as IPv4
+            bool isV4Mapped = true;
+            for (int i = 0; i < 10; i++)
+            {
+                if (addr[i] != 0)
+                {
+                    isV4Mapped = false;
+                    break;
+                }
+            }
+            if (isV4Mapped && addr[10] == 0xFF && addr[11] == 0xFF && addr[12] == 127)
+            {
+                return string.Format("v4:{0}.{1}.{2}.{3}", addr[12], addr[13], addr[14], addr[15]);
+            }
+            return null;
+        }
+
+        private static void AddListener(Dictionary<int, HashSet<int>> map, int port, int pid)
+        {
+            if (port <= 0 || pid <= 0) return;
+            HashSet<int> set;
+            if (!map.TryGetValue(port, out set))
+            {
+                set = new HashSet<int>();
+                map[port] = set;
+            }
+            set.Add(pid);
+        }
+
+        private static void CollectTcp4Rows(Dictionary<int, HashSet<int>> listeners, List<LoopbackEstabRow> estabRows)
+        {
+            int size = 0;
+            uint ret = GetExtendedTcpTable(IntPtr.Zero, ref size, false, AF_INET, TCP_TABLE_OWNER_PID_ALL, 0);
+            if (size <= 0 || (ret != 0 && ret != ERROR_INSUFFICIENT_BUFFER)) return;
+
+            for (int attempt = 0; attempt < 3; attempt++)
+            {
+                int allocSize = size + 16384;
+                int reqSize = allocSize;
+                IntPtr buf = Marshal.AllocHGlobal(allocSize);
+                try
+                {
+                    ret = GetExtendedTcpTable(buf, ref reqSize, false, AF_INET, TCP_TABLE_OWNER_PID_ALL, 0);
+                    if (ret == ERROR_INSUFFICIENT_BUFFER && reqSize > 0)
+                    {
+                        size = reqSize;
+                        continue;
+                    }
+                    if (ret != 0) return;
+
+                    int count = Marshal.ReadInt32(buf);
+                    if (count <= 0) return;
+                    int rowSize = Marshal.SizeOf(typeof(MIB_TCPROW_OWNER_PID));
+                    if (4L + (long)count * rowSize > allocSize) return;
+
+                    IntPtr rowPtr = new IntPtr(buf.ToInt64() + 4);
+                    for (int i = 0; i < count; i++)
+                    {
+                        MIB_TCPROW_OWNER_PID row = (MIB_TCPROW_OWNER_PID)Marshal.PtrToStructure(rowPtr, typeof(MIB_TCPROW_OWNER_PID));
+                        rowPtr = new IntPtr(rowPtr.ToInt64() + rowSize);
+
+                        int localPort = NetworkToHostPort(row.dwLocalPort);
+                        int pid = (int)row.dwOwningPid;
+                        if (row.dwState == MIB_TCP_STATE_LISTEN)
+                        {
+                            AddListener(listeners, localPort, pid);
+                        }
+                        else if (row.dwState == MIB_TCP_STATE_ESTAB)
+                        {
+                            string lAddr = CanonicalLoopbackIpv4(row.dwLocalAddr);
+                            if (lAddr == null) continue;
+                            string rAddr = CanonicalLoopbackIpv4(row.dwRemoteAddr);
+                            if (rAddr == null) continue;
+                            int remotePort = NetworkToHostPort(row.dwRemotePort);
+                            if (localPort <= 0 || remotePort <= 0 || pid <= 0) continue;
+
+                            LoopbackEstabRow er = new LoopbackEstabRow();
+                            er.LocalAddr = lAddr;
+                            er.LocalPort = localPort;
+                            er.RemoteAddr = rAddr;
+                            er.RemotePort = remotePort;
+                            er.Pid = pid;
+                            estabRows.Add(er);
+                        }
+                    }
+                    return;
+                }
+                catch
+                {
+                    return;
+                }
+                finally
+                {
+                    Marshal.FreeHGlobal(buf);
+                }
+            }
+        }
+
+        private static void CollectTcp6Rows(Dictionary<int, HashSet<int>> listeners, List<LoopbackEstabRow> estabRows)
+        {
+            int size = 0;
+            uint ret = GetExtendedTcpTable(IntPtr.Zero, ref size, false, AF_INET6, TCP_TABLE_OWNER_PID_ALL, 0);
+            if (size <= 0 || (ret != 0 && ret != ERROR_INSUFFICIENT_BUFFER)) return;
+
+            for (int attempt = 0; attempt < 3; attempt++)
+            {
+                int allocSize = size + 16384;
+                int reqSize = allocSize;
+                IntPtr buf = Marshal.AllocHGlobal(allocSize);
+                try
+                {
+                    ret = GetExtendedTcpTable(buf, ref reqSize, false, AF_INET6, TCP_TABLE_OWNER_PID_ALL, 0);
+                    if (ret == ERROR_INSUFFICIENT_BUFFER && reqSize > 0)
+                    {
+                        size = reqSize;
+                        continue;
+                    }
+                    if (ret != 0) return;
+
+                    int count = Marshal.ReadInt32(buf);
+                    if (count <= 0) return;
+                    int rowSize = Marshal.SizeOf(typeof(MIB_TCP6ROW_OWNER_PID));
+                    if (4L + (long)count * rowSize > allocSize) return;
+
+                    IntPtr rowPtr = new IntPtr(buf.ToInt64() + 4);
+                    for (int i = 0; i < count; i++)
+                    {
+                        MIB_TCP6ROW_OWNER_PID row = (MIB_TCP6ROW_OWNER_PID)Marshal.PtrToStructure(rowPtr, typeof(MIB_TCP6ROW_OWNER_PID));
+                        rowPtr = new IntPtr(rowPtr.ToInt64() + rowSize);
+
+                        int localPort = NetworkToHostPort(row.dwLocalPort);
+                        int pid = (int)row.dwOwningPid;
+                        if (row.dwState == MIB_TCP_STATE_LISTEN)
+                        {
+                            AddListener(listeners, localPort, pid);
+                        }
+                        else if (row.dwState == MIB_TCP_STATE_ESTAB)
+                        {
+                            string lAddr = CanonicalLoopbackIpv6(row.ucLocalAddr);
+                            if (lAddr == null) continue;
+                            string rAddr = CanonicalLoopbackIpv6(row.ucRemoteAddr);
+                            if (rAddr == null) continue;
+                            int remotePort = NetworkToHostPort(row.dwRemotePort);
+                            if (localPort <= 0 || remotePort <= 0 || pid <= 0) continue;
+
+                            LoopbackEstabRow er = new LoopbackEstabRow();
+                            er.LocalAddr = lAddr;
+                            er.LocalPort = localPort;
+                            er.RemoteAddr = rAddr;
+                            er.RemotePort = remotePort;
+                            er.Pid = pid;
+                            estabRows.Add(er);
+                        }
+                    }
+                    return;
+                }
+                catch
+                {
+                    return;
+                }
+                finally
+                {
+                    Marshal.FreeHGlobal(buf);
+                }
+            }
+        }
+
+        public static LoopbackTcpSnapshot SnapshotLoopbackTcpConnections()
+        {
+            LoopbackTcpSnapshot snap = new LoopbackTcpSnapshot();
+            List<LoopbackEstabRow> estabRows = new List<LoopbackEstabRow>();
+
+            CollectTcp4Rows(snap.ListenersByPort, estabRows);
+            CollectTcp6Rows(snap.ListenersByPort, estabRows);
+
+            if (estabRows.Count == 0) return snap;
+
+            Dictionary<string, int> tupleToPid = new Dictionary<string, int>(StringComparer.Ordinal);
+            for (int i = 0; i < estabRows.Count; i++)
+            {
+                LoopbackEstabRow row = estabRows[i];
+                string key = string.Format("{0}:{1}->{2}:{3}", row.LocalAddr, row.LocalPort, row.RemoteAddr, row.RemotePort);
+                if (!tupleToPid.ContainsKey(key))
+                {
+                    tupleToPid[key] = row.Pid;
+                }
+            }
+
+            HashSet<string> emittedPairs = new HashSet<string>(StringComparer.Ordinal);
+            for (int i = 0; i < estabRows.Count; i++)
+            {
+                LoopbackEstabRow row = estabRows[i];
+                string reverseKey = string.Format("{0}:{1}->{2}:{3}", row.RemoteAddr, row.RemotePort, row.LocalAddr, row.LocalPort);
+                int peerPid;
+                if (!tupleToPid.TryGetValue(reverseKey, out peerPid)) continue;
+                if (peerPid == row.Pid || peerPid <= 0) continue;
+
+                int pidA = row.Pid;
+                int portA = row.LocalPort;
+                int pidB = peerPid;
+                int portB = row.RemotePort;
+                if (pidA > pidB || (pidA == pidB && portA > portB))
+                {
+                    int tmpPid = pidA; pidA = pidB; pidB = tmpPid;
+                    int tmpPort = portA; portA = portB; portB = tmpPort;
+                }
+
+                string pairKey = string.Format("{0}:{1}|{2}:{3}", pidA, portA, pidB, portB);
+                if (emittedPairs.Add(pairKey))
+                {
+                    LoopbackTcpPair pair = new LoopbackTcpPair();
+                    pair.PidA = pidA;
+                    pair.PortA = portA;
+                    pair.PidB = pidB;
+                    pair.PortB = portB;
+                    snap.Pairs.Add(pair);
+                }
+            }
+
+            return snap;
+        }
+
+        // ── Authenticode Signer Organization Reader (Cached, Quote-Aware DN) ─
+
+        private sealed class SignerCacheItem
+        {
+            public long LastWriteTicks;
+            public string Organization;
+        }
+
+        private static readonly object SignerCacheLock = new object();
+        private static readonly Dictionary<string, SignerCacheItem> SignerCache =
+            new Dictionary<string, SignerCacheItem>(StringComparer.OrdinalIgnoreCase);
+
+        public static string GetAuthenticodeSignerOrg(string filePath)
+        {
+            if (string.IsNullOrWhiteSpace(filePath)) return "";
+            string std = ProxyURLParser.StandardizePath(filePath);
+            if (string.IsNullOrEmpty(std)) return "";
+
+            long mtimeTicks = 0;
+            try
+            {
+                if (!File.Exists(std)) return "";
+                mtimeTicks = File.GetLastWriteTimeUtc(std).Ticks;
+            }
+            catch
+            {
+                return "";
+            }
+
+            lock (SignerCacheLock)
+            {
+                SignerCacheItem cached;
+                if (SignerCache.TryGetValue(std, out cached) && cached.LastWriteTicks == mtimeTicks)
+                {
+                    return cached.Organization;
+                }
+            }
+
+            string org = ReadAuthenticodeSignerOrgUncached(std);
+
+            lock (SignerCacheLock)
+            {
+                if (SignerCache.Count > 2048) SignerCache.Clear();
+                SignerCacheItem item = new SignerCacheItem();
+                item.LastWriteTicks = mtimeTicks;
+                item.Organization = org;
+                SignerCache[std] = item;
+            }
+            return org;
+        }
+
+        private static string ReadAuthenticodeSignerOrgUncached(string filePath)
+        {
+            X509Certificate rawCert = null;
+            X509Certificate2 cert2 = null;
+            try
+            {
+                rawCert = X509Certificate.CreateFromSignedFile(filePath);
+                if (rawCert == null) return "";
+                cert2 = new X509Certificate2(rawCert);
+                string multiline = cert2.SubjectName.Format(true);
+                string parsed = ParseOrgFromMultilineDn(multiline);
+                if (!string.IsNullOrEmpty(parsed)) return parsed;
+                return ParseOrgFromQuotedDn(cert2.Subject);
+            }
+            catch
+            {
+                return "";
+            }
+            finally
+            {
+                if (cert2 != null) { try { cert2.Reset(); } catch { } }
+                if (rawCert != null) { try { rawCert.Reset(); } catch { } }
+            }
+        }
+
+        private static string ParseOrgFromMultilineDn(string multiline)
+        {
+            if (string.IsNullOrWhiteSpace(multiline)) return "";
+            string org = "";
+            string cn = "";
+            string[] lines = multiline.Split(new char[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
+            for (int i = 0; i < lines.Length; i++)
+            {
+                string line = lines[i].Trim();
+                int eq = line.IndexOf('=');
+                if (eq <= 0) continue;
+                string key = line.Substring(0, eq).Trim();
+                string val = UnquoteDnValue(line.Substring(eq + 1).Trim());
+                if (string.IsNullOrEmpty(val)) continue;
+                if (string.Equals(key, "O", StringComparison.OrdinalIgnoreCase) && string.IsNullOrEmpty(org))
+                {
+                    org = val;
+                }
+                else if (string.Equals(key, "CN", StringComparison.OrdinalIgnoreCase) && string.IsNullOrEmpty(cn))
+                {
+                    cn = val;
+                }
+            }
+            return !string.IsNullOrEmpty(org) ? org : cn;
+        }
+
+        private static string ParseOrgFromQuotedDn(string dn)
+        {
+            if (string.IsNullOrWhiteSpace(dn)) return "";
+            string org = "";
+            string cn = "";
+            List<string> parts = SplitDnPreservingQuotes(dn);
+            for (int i = 0; i < parts.Count; i++)
+            {
+                string part = parts[i].Trim();
+                int eq = part.IndexOf('=');
+                if (eq <= 0) continue;
+                string key = part.Substring(0, eq).Trim();
+                string val = UnquoteDnValue(part.Substring(eq + 1).Trim());
+                if (string.IsNullOrEmpty(val)) continue;
+                if (string.Equals(key, "O", StringComparison.OrdinalIgnoreCase) && string.IsNullOrEmpty(org))
+                {
+                    org = val;
+                }
+                else if (string.Equals(key, "CN", StringComparison.OrdinalIgnoreCase) && string.IsNullOrEmpty(cn))
+                {
+                    cn = val;
+                }
+            }
+            return !string.IsNullOrEmpty(org) ? org : cn;
+        }
+
+        private static List<string> SplitDnPreservingQuotes(string dn)
+        {
+            List<string> result = new List<string>();
+            StringBuilder current = new StringBuilder();
+            bool inQuotes = false;
+            for (int i = 0; i < dn.Length; i++)
+            {
+                char ch = dn[i];
+                if (ch == '"')
+                {
+                    if (inQuotes && i + 1 < dn.Length && dn[i + 1] == '"')
+                    {
+                        current.Append('"');
+                        i++;
+                    }
+                    else
+                    {
+                        inQuotes = !inQuotes;
+                        current.Append(ch);
+                    }
+                }
+                else if (ch == ',' && !inQuotes)
+                {
+                    result.Add(current.ToString());
+                    current.Length = 0;
+                }
+                else
+                {
+                    current.Append(ch);
+                }
+            }
+            if (current.Length > 0) result.Add(current.ToString());
+            return result;
+        }
+
+        private static string UnquoteDnValue(string raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) return "";
+            string s = raw.Trim();
+            if (s.Length >= 2 && s[0] == '"' && s[s.Length - 1] == '"')
+            {
+                s = s.Substring(1, s.Length - 2).Replace("\"\"", "\"");
+            }
+            return s.Trim();
         }
     }
 }

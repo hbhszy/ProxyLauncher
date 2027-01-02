@@ -158,6 +158,8 @@ namespace ProxyLauncher
         public string ExtraArgsText { get; set; }
         public ProxyBridgeProtocol PbProtocol { get; set; }
         public string PbExtraPatterns { get; set; }
+        public List<string> PbAutoPatterns { get; set; }
+        public List<string> PbIgnoredPatterns { get; set; }
 
         public PerAppConfig()
         {
@@ -167,6 +169,8 @@ namespace ProxyLauncher
             ExtraArgsText = "";
             PbProtocol = ProxyBridgeProtocol.Tcp;
             PbExtraPatterns = "";
+            PbAutoPatterns = new List<string>();
+            PbIgnoredPatterns = new List<string>();
         }
 
         public PerAppConfig Clone()
@@ -178,6 +182,8 @@ namespace ProxyLauncher
             copy.ExtraArgsText = ExtraArgsText ?? "";
             copy.PbProtocol = PbProtocol;
             copy.PbExtraPatterns = PbExtraPatterns ?? "";
+            copy.PbAutoPatterns = PbAutoPatterns != null ? new List<string>(PbAutoPatterns) : new List<string>();
+            copy.PbIgnoredPatterns = PbIgnoredPatterns != null ? new List<string>(PbIgnoredPatterns) : new List<string>();
             return copy;
         }
 
@@ -190,7 +196,9 @@ namespace ProxyLauncher
                     || !string.IsNullOrWhiteSpace(ExtraEnvText)
                     || !string.IsNullOrWhiteSpace(ExtraArgsText)
                     || PbProtocol != ProxyBridgeProtocol.Tcp
-                    || !string.IsNullOrWhiteSpace(PbExtraPatterns);
+                    || !string.IsNullOrWhiteSpace(PbExtraPatterns)
+                    || (PbAutoPatterns != null && PbAutoPatterns.Count > 0)
+                    || (PbIgnoredPatterns != null && PbIgnoredPatterns.Count > 0);
             }
         }
     }
@@ -235,6 +243,7 @@ namespace ProxyLauncher
         public List<string> ProxyBridgeAppPaths { get; set; }
         public bool ProxyBridgeInitialized { get; set; }
         public string ProxyBridgeCustomDir { get; set; }
+        public bool AutoDiscoverCompanions { get; set; }
 
         // 极简白名单：只展示用户主动管理的应用
         public List<string> ManagedAppPaths { get; set; }
@@ -264,6 +273,7 @@ namespace ProxyLauncher
             ProxyBridgeAppPaths = new List<string>();
             ProxyBridgeInitialized = false;
             ProxyBridgeCustomDir = "";
+            AutoDiscoverCompanions = true;
 
             ManagedAppPaths = new List<string>();
             ManagedAppsInitialized = false;
@@ -305,6 +315,7 @@ namespace ProxyLauncher
             copy.ProxyBridgeAppPaths = ProxyBridgeAppPaths != null ? new List<string>(ProxyBridgeAppPaths) : new List<string>();
             copy.ProxyBridgeInitialized = ProxyBridgeInitialized;
             copy.ProxyBridgeCustomDir = ProxyBridgeCustomDir ?? "";
+            copy.AutoDiscoverCompanions = AutoDiscoverCompanions;
 
             copy.ManagedAppPaths = ManagedAppPaths != null ? new List<string>(ManagedAppPaths) : new List<string>();
             copy.ManagedAppsInitialized = ManagedAppsInitialized;
@@ -903,6 +914,8 @@ namespace ProxyLauncher
                 item["extraArgsText"] = kv.Value.ExtraArgsText ?? "";
                 item["pbProtocol"] = EnumHelpers.ToConfigString(kv.Value.PbProtocol);
                 item["pbExtraPatterns"] = kv.Value.PbExtraPatterns ?? "";
+                item["pbAutoPatterns"] = kv.Value.PbAutoPatterns ?? new List<string>();
+                item["pbIgnoredPatterns"] = kv.Value.PbIgnoredPatterns ?? new List<string>();
                 perAppMap[kv.Key] = item;
             }
 
@@ -918,6 +931,7 @@ namespace ProxyLauncher
             Dictionary<string, object> root = new Dictionary<string, object>();
             root["autoCheckUpdates"] = cfg.AutoCheckUpdates;
             root["autoChromiumFlags"] = cfg.AutoChromiumFlags;
+            root["autoDiscoverCompanions"] = cfg.AutoDiscoverCompanions;
             root["customAppPaths"] = cfg.CustomAppPaths;
             root["injectAgyGatewayProxy"] = cfg.InjectAgyGatewayProxy;
             root["autoResumeAfterTun"] = cfg.AutoResumeAfterTun;
@@ -958,6 +972,7 @@ namespace ProxyLauncher
             cfg.ProxyBridgeAppPaths = ReadPathList(root, "proxyBridgeAppPaths");
             cfg.ProxyBridgeInitialized = ReadBool(root, "proxyBridgeInitialized", false);
             cfg.ProxyBridgeCustomDir = ReadString(root, "proxyBridgeCustomDir", "");
+            cfg.AutoDiscoverCompanions = ReadBool(root, "autoDiscoverCompanions", true);
             cfg.ManagedAppPaths = ReadPathList(root, "managedAppPaths");
             cfg.ManagedAppsInitialized = ReadBool(root, "managedAppsInitialized", false);
             cfg.SkippedUpdateVersion = ReadString(root, "skippedUpdateVersion", "");
@@ -980,6 +995,8 @@ namespace ProxyLauncher
                         p.ExtraArgsText = ReadString(item, "extraArgsText", "");
                         p.PbProtocol = EnumHelpers.ParseProtocol(ReadString(item, "pbProtocol", "TCP"));
                         p.PbExtraPatterns = ReadString(item, "pbExtraPatterns", "");
+                        p.PbAutoPatterns = ReadPatternList(item, "pbAutoPatterns");
+                        p.PbIgnoredPatterns = ReadPatternList(item, "pbIgnoredPatterns");
                         cfg.PerAppConfigs[ProxyURLParser.StandardizePath(kv.Key)] = p;
                     }
                 }
@@ -1038,6 +1055,30 @@ namespace ProxyLauncher
                 try { return Convert.ToDouble(v, CultureInfo.InvariantCulture); } catch { }
             }
             return def;
+        }
+
+        private static List<string> ReadPatternList(Dictionary<string, object> d, string key)
+        {
+            List<string> result = new List<string>();
+            HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            object v;
+            if (d.TryGetValue(key, out v))
+            {
+                object[] arr = v as object[];
+                if (arr != null)
+                {
+                    for (int i = 0; i < arr.Length; i++)
+                    {
+                        if (arr[i] == null) continue;
+                        string trimmed = arr[i].ToString().Trim();
+                        if (trimmed.Length > 0 && seen.Add(trimmed))
+                        {
+                            result.Add(trimmed);
+                        }
+                    }
+                }
+            }
+            return result;
         }
 
         private static List<string> ReadPathList(Dictionary<string, object> d, string key)

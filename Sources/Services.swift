@@ -448,9 +448,25 @@ enum AppLauncher {
         return (paths, bundleIds)
     }
 
-    static func quitApp(_ entry: AppEntry, force: Bool = false) async -> Bool {
+    static func quitApp(
+        _ entry: AppEntry,
+        force: Bool = false,
+        cleanupContext: CompanionCleanupContext? = nil
+    ) async -> Bool {
         let targets = runningApps(matching: entry)
         if targets.isEmpty { return true }
+
+        var companionTargets: [CompanionQuitTarget] = []
+        if let ctx = cleanupContext {
+            let mainPids = targets.map { $0.processIdentifier }.filter { $0 > 0 }
+            companionTargets = await Task.detached(priority: .utility) {
+                CompanionDiscovery.snapshotCompanionTargetsForQuit(
+                    entry: entry,
+                    mainPids: mainPids,
+                    cleanupCtx: ctx
+                )
+            }.value
+        }
 
         for app in targets {
             if force {
@@ -468,6 +484,9 @@ enum AppLauncher {
             if remaining.isEmpty {
                 // 给 Electron 单实例锁和子进程（如 language_server）一点清理时间
                 try? await Task.sleep(nanoseconds: 350_000_000)
+                if !companionTargets.isEmpty {
+                    await cleanupResidualCompanions(companionTargets, force: force)
+                }
                 return true
             }
             // 第 3 秒时若仍在运行，再补发一次 terminate
@@ -477,7 +496,48 @@ enum AppLauncher {
                 }
             }
         }
-        return runningApps(matching: entry).isEmpty
+        let exited = runningApps(matching: entry).isEmpty
+        if exited && !companionTargets.isEmpty {
+            await cleanupResidualCompanions(companionTargets, force: force)
+        }
+        return exited
+    }
+
+    private static func cleanupResidualCompanions(_ targets: [CompanionQuitTarget], force: Bool) async {
+        let alive = targets.filter { isSameProcessStillAlive($0) }
+        guard !alive.isEmpty else { return }
+
+        for target in alive {
+            kill(target.pid, SIGTERM)
+        }
+
+        // Best-effort bounded wait (~1.2s); escalate to SIGKILL only when force == true
+        for attempt in 0..<12 {
+            try? await Task.sleep(nanoseconds: 100_000_000)
+            var anyAlive = false
+            for target in alive {
+                if isSameProcessStillAlive(target) {
+                    anyAlive = true
+                    if force && attempt == 6 {
+                        kill(target.pid, SIGKILL)
+                    }
+                }
+            }
+            if !anyAlive { break }
+        }
+    }
+
+    private static func isSameProcessStillAlive(_ target: CompanionQuitTarget) -> Bool {
+        guard target.pid > 0 else { return false }
+        let currentPath = CompanionDiscovery.processPath(for: target.pid)
+        guard !currentPath.isEmpty, currentPath == target.imagePath else { return false }
+        if target.startTimeUs > 0 {
+            let currentStart = CompanionDiscovery.processStartTimeUs(for: target.pid)
+            if currentStart > 0 && currentStart != target.startTimeUs {
+                return false
+            }
+        }
+        return true
     }
 
     static func launch(
@@ -486,10 +546,11 @@ enum AppLauncher {
         globalConfig: ProxyConfig,
         perApp: PerAppConfig,
         restartIfRunning: Bool,
-        forceQuit: Bool = false
+        forceQuit: Bool = false,
+        cleanupContext: CompanionCleanupContext? = nil
     ) async -> LaunchResult {
         if restartIfRunning && !runningApps(matching: entry).isEmpty {
-            let exited = await quitApp(entry, force: forceQuit)
+            let exited = await quitApp(entry, force: forceQuit, cleanupContext: cleanupContext)
             if !exited {
                 return .timeoutWaitingForQuit
             }

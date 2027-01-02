@@ -187,6 +187,106 @@ struct MacOSTestRunner {
             try assertEqual("BOTH", proxyRules[2]["protocol"] as? String, "Per-app rule protocol must be BOTH")
         }
 
+        runTest("PerAppConfig auto/ignored patterns and autoDiscoverCompanions Codable compatibility") {
+            let legacyJSON = #"{"proxyURL":"http://127.0.0.1:7897"}"#.data(using: .utf8)!
+            let legacy = try JSONDecoder().decode(ProxyConfig.self, from: legacyJSON)
+            try assertTrue(legacy.autoDiscoverCompanions, "Legacy config defaults autoDiscoverCompanions to true")
+
+            var autoOnly = PerAppConfig()
+            autoOnly.pbAutoPatterns = ["opencode-cli", "*/.codex/*"]
+            try assertTrue(autoOnly.isCustomized, "Non-empty pbAutoPatterns marks isCustomized")
+
+            var ignoredOnly = PerAppConfig()
+            ignoredOnly.pbIgnoredPatterns = ["opencode-pty"]
+            try assertTrue(ignoredOnly.isCustomized, "Non-empty pbIgnoredPatterns marks isCustomized")
+
+            var cfg = ProxyConfig()
+            cfg.autoDiscoverCompanions = false
+            cfg.perAppConfigs["/Applications/OpenCode.app"] = autoOnly
+            let encoded = try JSONEncoder().encode(cfg)
+            let decoded = try JSONDecoder().decode(ProxyConfig.self, from: encoded)
+            try assertEqual(false, decoded.autoDiscoverCompanions, "Round-trip autoDiscoverCompanions")
+            try assertEqual(["opencode-cli", "*/.codex/*"], decoded.perAppConfigs["/Applications/OpenCode.app"]?.pbAutoPatterns ?? [], "Round-trip pbAutoPatterns")
+        }
+
+        runTest("ProxyBridgeController OpenCode/Codex multi-process rules and ignore filtering") {
+            let opencode = AppEntry(
+                id: "/Applications/OpenCode.app",
+                path: "/Applications/OpenCode.app",
+                name: "OpenCode",
+                bundleId: "ai.opencode.desktop",
+                executableName: "opencode-desktop",
+                isChromiumBased: false,
+                isAntigravity: false,
+                isCustomAdded: false,
+                isPinned: false,
+                isRunning: false,
+                isProxiedByUs: false,
+                isProxyBridgeSelected: true
+            )
+            let ocCfg = PerAppConfig(
+                pbExtraPatterns: "manual-override",
+                pbAutoPatterns: ["opencode-extra"],
+                pbIgnoredPatterns: ["opencode-pty"]
+            )
+            let ocPat = ProxyBridgeController.autoProcessPatterns(for: opencode, perApp: ocCfg)
+            try assertTrue(ocPat.contains("opencode-cli"), "OpenCode includes opencode-cli")
+            try assertTrue(ocPat.contains("opencode-browser-engine"), "OpenCode includes opencode-browser-engine")
+            try assertTrue(ocPat.contains("opencode-extra"), "OpenCode includes auto pattern")
+            try assertTrue(ocPat.contains("manual-override"), "OpenCode includes user extra pattern")
+            try assertTrue(!ocPat.contains("opencode-pty"), "Ignored family pattern must be excluded")
+            try assertTrue(!ocPat.contains("*opencode*"), "Must not emit broad *opencode*")
+
+            let codex = AppEntry(
+                id: "/Applications/Codex.app",
+                path: "/Applications/Codex.app",
+                name: "Codex",
+                bundleId: "com.openai.codex",
+                executableName: "Codex",
+                isChromiumBased: true,
+                isAntigravity: false,
+                isCustomAdded: false,
+                isPinned: false,
+                isRunning: false,
+                isProxiedByUs: false,
+                isProxyBridgeSelected: true
+            )
+            let codexPat = ProxyBridgeController.autoProcessPatterns(for: codex, perApp: PerAppConfig())
+            try assertTrue(codexPat.contains("*/.codex/*"), "Codex includes */.codex/*")
+            try assertTrue(codexPat.contains("codex"), "Codex includes codex")
+            try assertTrue(codexPat.contains("codex-*"), "Codex includes codex-*")
+        }
+
+        runTest("CompanionDiscovery pattern generalization and wildcard matcher") {
+            let cliPat = CompanionDiscovery.generalizeCompanionPattern(
+                candPath: "/Users/demo/Library/Application Support/rune-opencode/2.7.0-arm64/opencode-cli",
+                candExe: "opencode-cli"
+            )
+            try assertEqual("opencode-cli", cliPat ?? "", "Specific name generalizes to bare filename")
+
+            let verFile = CompanionDiscovery.generalizeCompanionPattern(
+                candPath: "/Users/demo/.codex/bin/codex-runner-0.6.1",
+                candExe: "codex-runner-0.6.1"
+            )
+            try assertEqual("codex-runner-*", verFile ?? "", "Version-suffixed filename generalizes suffix")
+
+            let home = URL(fileURLWithPath: NSHomeDirectory()).standardizedFileURL.path
+            let extPath = "\(home)/.codex/plugins/cache/openai-bundled/chrome/26.1120.50957/extension-host/darwin/arm64/extension-host"
+            let extPat = CompanionDiscovery.generalizeCompanionPattern(candPath: extPath, candExe: "extension-host")
+            try assertEqual(
+                "\(home)/.codex/plugins/cache/openai-bundled/chrome/*/extension-host/darwin/arm64/extension-host",
+                extPat ?? "",
+                "Generic extension-host generalizes version segment with anchor"
+            )
+
+            let tmpWorker = CompanionDiscovery.generalizeCompanionPattern(candPath: "/tmp/worker", candExe: "worker")
+            try assertTrue(tmpWorker == nil, "Generic binary in /tmp must be skipped")
+
+            try assertTrue(CompanionDiscovery.matchesRulePattern("opencode-cli", fullPath: "/a/b/opencode-cli", exeName: "opencode-cli"), "Filename match")
+            try assertTrue(!CompanionDiscovery.matchesRulePattern("*opencode*", fullPath: "/Users/u/.cache/opencode/python3", exeName: "python3"), "Filename pattern must not match directory")
+            try assertTrue(CompanionDiscovery.matchesRulePattern("*/.codex/*", fullPath: "/Users/u/.codex/plugins/extension-host", exeName: "extension-host"), "Path pattern matches full path")
+        }
+
         print("==> macOS tests finished: \(passed) passed, \(failed) failed")
         if failed > 0 {
             exit(1)

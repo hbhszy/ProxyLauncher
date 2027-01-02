@@ -153,6 +153,7 @@ $Sources = @(
     $AssemblyInfoFile,
     (Join-Path $WinSrcDir "Models.cs"),
     (Join-Path $WinSrcDir "Win32Interop.cs"),
+    (Join-Path $WinSrcDir "CompanionDiscovery.cs"),
     (Join-Path $WinSrcDir "Services.cs"),
     (Join-Path $WinSrcDir "ProxyBridgeController.cs"),
     (Join-Path $WinSrcDir "AppViewModel.cs"),

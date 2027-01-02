@@ -758,6 +758,14 @@ namespace ProxyLauncher
                     settingsView.RefreshUpdateUi();
                 }
             }
+            else if (_vm.ActiveScreen.Kind == ActiveScreenKind.AppDetail)
+            {
+                AppDetailScreenView detailView = _currentView as AppDetailScreenView;
+                if (detailView != null)
+                {
+                    detailView.RefreshAutoPatternsUi();
+                }
+            }
         }
 
         private void OnVmLogsUpdated()
@@ -3096,15 +3104,21 @@ namespace ProxyLauncher
     {
         private readonly AppViewModel _vm;
         private readonly AppEntry _entry;
+        private readonly ThemePalette _pal;
         private readonly PerAppConfig _perApp;
         private readonly TextBox _extraPatternsBox;
         private readonly TextBox _customProxyBox;
         private readonly TextBox _previewBox;
+        private readonly StackPanel _autoSectionPanel;
+        private readonly WrapPanel _autoChipsWrap;
+        private readonly Border _resetIgnoredBtn;
+        private readonly TextBlock _autoEmptyHint;
 
         public AppDetailScreenView(AppViewModel vm, AppEntry entry, ThemePalette pal)
         {
             _vm = vm;
             _entry = entry;
+            _pal = pal;
             _perApp = vm.GetPerAppConfig(entry.Path);
             LastChildFill = true;
 
@@ -3187,6 +3201,50 @@ namespace ProxyLauncher
                 extraBox.Margin = new Thickness(0, 0, 0, 10);
                 body.Children.Add(extraBox);
 
+                // Auto-discovered companion processes section (chips with one-click ignore & reset)
+                _autoSectionPanel = new StackPanel
+                {
+                    Orientation = Orientation.Vertical,
+                    Margin = new Thickness(0, 0, 0, 10)
+                };
+
+                DockPanel autoHeader = new DockPanel { Margin = new Thickness(0, 0, 0, 5) };
+                _resetIgnoredBtn = UIFactory.CreateTextButton(
+                    "重置忽略",
+                    pal,
+                    delegate() { _vm.ResetIgnoredPatterns(_entry.Path); },
+                    10.5, false, false, true, "恢复已被屏蔽的自动发现规则");
+                DockPanel.SetDock(_resetIgnoredBtn, Dock.Right);
+                autoHeader.Children.Add(_resetIgnoredBtn);
+
+                autoHeader.Children.Add(new TextBlock
+                {
+                    Text = "自动发现的关联进程",
+                    FontFamily = UIFactory.UiFont,
+                    FontSize = 11.0,
+                    FontWeight = FontWeights.SemiBold,
+                    Foreground = pal.PrimaryText,
+                    VerticalAlignment = VerticalAlignment.Center
+                });
+                _autoSectionPanel.Children.Add(autoHeader);
+
+                _autoChipsWrap = new WrapPanel
+                {
+                    Orientation = Orientation.Horizontal
+                };
+                _autoSectionPanel.Children.Add(_autoChipsWrap);
+
+                _autoEmptyHint = new TextBlock
+                {
+                    Text = "部分自动发现规则已屏蔽，可点击右侧「重置忽略」恢复",
+                    FontFamily = UIFactory.UiFont,
+                    FontSize = 10.5,
+                    Foreground = pal.SecondaryText,
+                    TextWrapping = TextWrapping.Wrap
+                };
+                _autoSectionPanel.Children.Add(_autoEmptyHint);
+                body.Children.Add(_autoSectionPanel);
+
                 body.Children.Add(new TextBlock
                 {
                     Text = "当前匹配规则",
@@ -3205,7 +3263,7 @@ namespace ProxyLauncher
                 };
                 _previewBox = new TextBox
                 {
-                    Text = ProxyBridgeController.AutoProcessPatterns(entry, _perApp.PbExtraPatterns),
+                    Text = ProxyBridgeController.AutoProcessPatterns(entry, _perApp),
                     FontFamily = UIFactory.MonoFont,
                     FontSize = 10.5,
                     Foreground = pal.SecondaryText,
@@ -3218,10 +3276,12 @@ namespace ProxyLauncher
                 previewWrap.Child = _previewBox;
                 body.Children.Add(previewWrap);
 
+                RefreshAutoPatternsUi();
+
                 _extraPatternsBox.TextChanged += delegate(object s, TextChangedEventArgs e)
                 {
                     _perApp.PbExtraPatterns = _extraPatternsBox.Text;
-                    _previewBox.Text = ProxyBridgeController.AutoProcessPatterns(_entry, _perApp.PbExtraPatterns);
+                    _previewBox.Text = ProxyBridgeController.AutoProcessPatterns(_entry, _perApp);
                 };
             }
 
@@ -3263,6 +3323,114 @@ namespace ProxyLauncher
             body.Children.Add(footer);
 
             Children.Add(UIFactory.CreateScrollViewer(body));
+        }
+
+        public void RefreshAutoPatternsUi()
+        {
+            if (_autoSectionPanel == null || _autoChipsWrap == null || _previewBox == null) return;
+
+            PerAppConfig latest = _vm.GetPerAppConfig(_entry.Path);
+            _perApp.PbAutoPatterns = latest.PbAutoPatterns != null
+                ? new List<string>(latest.PbAutoPatterns)
+                : new List<string>();
+            _perApp.PbIgnoredPatterns = latest.PbIgnoredPatterns != null
+                ? new List<string>(latest.PbIgnoredPatterns)
+                : new List<string>();
+
+            bool hasAuto = _perApp.PbAutoPatterns.Count > 0;
+            bool hasIgnored = _perApp.PbIgnoredPatterns.Count > 0;
+
+            _autoSectionPanel.Visibility = (hasAuto || hasIgnored) ? Visibility.Visible : Visibility.Collapsed;
+            _resetIgnoredBtn.Visibility = hasIgnored ? Visibility.Visible : Visibility.Collapsed;
+            _autoEmptyHint.Visibility = (!hasAuto && hasIgnored) ? Visibility.Visible : Visibility.Collapsed;
+            _autoChipsWrap.Visibility = hasAuto ? Visibility.Visible : Visibility.Collapsed;
+
+            _autoChipsWrap.Children.Clear();
+            for (int i = 0; i < _perApp.PbAutoPatterns.Count; i++)
+            {
+                string pat = _perApp.PbAutoPatterns[i];
+                _autoChipsWrap.Children.Add(CreateAutoPatternChip(pat));
+            }
+
+            _previewBox.Text = ProxyBridgeController.AutoProcessPatterns(_entry, _perApp);
+        }
+
+        private UIElement CreateAutoPatternChip(string pattern)
+        {
+            Border chip = new Border
+            {
+                CornerRadius = new CornerRadius(10),
+                Background = _pal.SubtleBg,
+                BorderBrush = _pal.BorderBrush,
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(7, 2.5, 4, 2.5),
+                Margin = new Thickness(0, 0, 5, 5),
+                ToolTip = pattern
+            };
+
+            StackPanel sp = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+
+            string display = pattern;
+            if (display.Length > 34)
+            {
+                display = "..." + display.Substring(display.Length - 31);
+            }
+
+            sp.Children.Add(new TextBlock
+            {
+                Text = display,
+                FontFamily = UIFactory.MonoFont,
+                FontSize = 10.5,
+                Foreground = _pal.PrimaryText,
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(0, 0, 4, 0)
+            });
+
+            TextBlock closeGlyph = new TextBlock
+            {
+                Text = "×",
+                FontFamily = UIFactory.UiFont,
+                FontSize = 12,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = _pal.SecondaryText,
+                VerticalAlignment = VerticalAlignment.Center,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                Margin = new Thickness(0, -1, 0, 0)
+            };
+
+            Border removeBtn = new Border
+            {
+                Width = 16,
+                Height = 16,
+                CornerRadius = new CornerRadius(8),
+                Background = Brushes.Transparent,
+                Cursor = Cursors.Hand,
+                Child = closeGlyph,
+                ToolTip = "移除并屏蔽该自动关联规则"
+            };
+            removeBtn.MouseEnter += delegate(object s, MouseEventArgs e)
+            {
+                removeBtn.Background = _pal.HoverTileBg;
+                closeGlyph.Foreground = _pal.Red;
+            };
+            removeBtn.MouseLeave += delegate(object s, MouseEventArgs e)
+            {
+                removeBtn.Background = Brushes.Transparent;
+                closeGlyph.Foreground = _pal.SecondaryText;
+            };
+            removeBtn.MouseLeftButtonUp += delegate(object s, MouseButtonEventArgs e)
+            {
+                e.Handled = true;
+                _vm.IgnoreAutoLearnedPattern(_entry.Path, pattern);
+            };
+
+            sp.Children.Add(removeBtn);
+            chip.Child = sp;
+            return chip;
         }
 
         private void Save()

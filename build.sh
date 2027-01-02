@@ -90,6 +90,7 @@ mkdir -p "${APP_BUNDLE}/Contents/MacOS" "${APP_BUNDLE}/Contents/Resources"
 
 SWIFT_SOURCES=(
   "${ROOT_DIR}/Sources/Models.swift"
+  "${ROOT_DIR}/Sources/CompanionDiscovery.swift"
   "${ROOT_DIR}/Sources/Services.swift"
   "${ROOT_DIR}/Sources/ProxyBridgeController.swift"
   "${ROOT_DIR}/Sources/AppViewModel.swift"
@@ -106,6 +107,7 @@ compile_arch() {
     -framework AppKit \
     -framework SwiftUI \
     -framework Combine \
+    -framework Security \
     -framework SystemConfiguration \
     -framework UniformTypeIdentifiers \
     -framework UserNotifications \

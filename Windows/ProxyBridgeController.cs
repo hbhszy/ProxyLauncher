@@ -218,19 +218,67 @@ namespace ProxyLauncher
             return !string.IsNullOrEmpty(FindExecutablePath(customDir));
         }
 
+        private const int MaxProcessListUtf8Bytes = 20000;
+
         /// <summary>
-        /// 为指定 Windows 应用自动推导精准的 ProxyBridge 匹配规则（专用安装目录通配符 + 主可执行文件名 + 常见多进程补充）
+        /// 为指定 Windows 应用自动推导精准的 ProxyBridge 匹配规则（兼容旧签名重载）
         /// </summary>
         public static string AutoProcessPatterns(AppEntry entry, string extra)
         {
+            PerAppConfig temp = new PerAppConfig();
+            temp.PbExtraPatterns = extra ?? "";
+            bool truncated;
+            return AutoProcessPatterns(entry, temp, out truncated);
+        }
+
+        public static string AutoProcessPatterns(AppEntry entry, PerAppConfig perApp)
+        {
+            bool truncated;
+            return AutoProcessPatterns(entry, perApp, out truncated);
+        }
+
+        /// <summary>
+        /// 为指定 Windows 应用自动推导精准的 ProxyBridge 匹配规则：
+        /// 1) 独立安装目录 / MSIX 主通配符；2) 主可执行文件名；3) 用户手写高优规则；
+        /// 4) 第 1 层静态伴生提取；5) 常见多进程生态补充；6) 第 2 层运行时自动发现规则。
+        /// </summary>
+        public static string AutoProcessPatterns(AppEntry entry, PerAppConfig perApp, out bool truncated)
+        {
+            truncated = false;
+            if (entry == null) return "";
+
+            PerAppConfig cfg = perApp ?? new PerAppConfig();
+            HashSet<string> ignoredSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (cfg.PbIgnoredPatterns != null)
+            {
+                for (int i = 0; i < cfg.PbIgnoredPatterns.Count; i++)
+                {
+                    string ig = (cfg.PbIgnoredPatterns[i] ?? "").Trim();
+                    if (ig.Length > 0) ignoredSet.Add(ig);
+                }
+            }
+
             List<string> patterns = new List<string>();
             HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            int totalUtf8Bytes = 0;
+            bool hitLimit = false;
 
-            Action<string> add = delegate(string raw)
+            Action<string, bool> add = delegate(string raw, bool respectIgnored)
             {
-                if (string.IsNullOrWhiteSpace(raw)) return;
+                if (hitLimit || string.IsNullOrWhiteSpace(raw)) return;
                 string trimmed = raw.Trim();
-                if (seen.Add(trimmed)) patterns.Add(trimmed);
+                if (respectIgnored && ignoredSet.Contains(trimmed)) return;
+                if (!seen.Add(trimmed)) return;
+
+                int sepBytes = patterns.Count > 0 ? 2 : 0; // "; "
+                int addBytes = Encoding.UTF8.GetByteCount(trimmed);
+                if (totalUtf8Bytes + sepBytes + addBytes > MaxProcessListUtf8Bytes)
+                {
+                    hitLimit = true;
+                    return;
+                }
+                patterns.Add(trimmed);
+                totalUtf8Bytes += sepBytes + addBytes;
             };
 
             // 1. 若应用位于独立安装目录，生成 <AppDir>\* 覆盖所有 Helper / Renderer / language_server 子进程
@@ -238,53 +286,91 @@ namespace ProxyLauncher
             string msixSegment = AppScanner.GetWindowsAppsPackageSegment(entry.Path);
             if (!string.IsNullOrEmpty(msixSegment))
             {
-                add("*" + msixSegment + @"*\*");
+                add("*" + msixSegment + @"*\*", false);
             }
             else
             {
                 string dedicatedDir = ResolveDedicatedAppDir(entry.Path);
                 if (!string.IsNullOrEmpty(dedicatedDir))
                 {
-                    add(dedicatedDir + @"\*");
+                    add(dedicatedDir + @"\*", false);
                 }
             }
 
             // 2. 主可执行文件名（如 Antigravity.exe / chrome.exe）
             if (!string.IsNullOrWhiteSpace(entry.ExecutableName))
             {
-                add(entry.ExecutableName);
+                add(entry.ExecutableName, false);
             }
 
-            // 3. 常见多进程应用补充（避免宽泛全域通配符误伤其他 IDE / CLI / 浏览器工具）
-            string lowerExe = (entry.ExecutableName ?? "").ToLowerInvariant();
-            if (entry.IsAntigravity)
+            // 3. 用户自定义补充规则（最高用户优先级，不受忽略列表过滤，也不被护栏优先截断）
+            if (!string.IsNullOrWhiteSpace(cfg.PbExtraPatterns))
             {
-                add(@"*\antigravity\*language_server*");
-                add("agy.exe");
-            }
-            else if (lowerExe == "chrome.exe")
-            {
-                add("chrome_proxy.exe");
-            }
-            else if (lowerExe == "msedge.exe")
-            {
-                add("msedgewebview2.exe");
-            }
-
-            // 4. 用户自定义补充规则
-            if (!string.IsNullOrWhiteSpace(extra))
-            {
-                string[] tokens = extra.Split(new char[] { ';', ',', '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
+                string[] tokens = cfg.PbExtraPatterns.Split(new char[] { ';', ',', '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
                 for (int i = 0; i < tokens.Length; i++)
                 {
-                    add(tokens[i]);
+                    add(tokens[i], false);
                 }
             }
 
+            // 4. 第 1 层静态安装目录伴生提取（受忽略列表过滤）
+            List<string> bundled = CompanionDiscovery.ScanBundledCompanionExeNames(entry);
+            for (int i = 0; i < bundled.Count; i++)
+            {
+                add(bundled[i], true);
+            }
+
+            // 5. 常见多进程应用补充（避免宽泛全域通配符误伤其他 IDE / CLI / 浏览器工具，受忽略列表过滤）
+            string lowerExe = (entry.ExecutableName ?? "").ToLowerInvariant();
+            string lowerName = (entry.Name ?? "").ToLowerInvariant();
+            string lowerPkg = (entry.PackageName ?? "").ToLowerInvariant();
+            string dedicatedFolder = "";
+            string dedicatedDirForMatch = ResolveDedicatedAppDir(entry.Path);
+            if (!string.IsNullOrEmpty(dedicatedDirForMatch))
+            {
+                dedicatedFolder = (Path.GetFileName(dedicatedDirForMatch) ?? "").ToLowerInvariant();
+            }
+
+            if (entry.IsAntigravity)
+            {
+                add(@"*\antigravity\*language_server*", true);
+                add("agy.exe", true);
+            }
+            else if (lowerExe == "chrome.exe")
+            {
+                add("chrome_proxy.exe", true);
+            }
+            else if (lowerExe == "msedge.exe")
+            {
+                add("msedgewebview2.exe", true);
+            }
+            else if (lowerName.Contains("opencode") || lowerExe.Contains("opencode") || dedicatedFolder.Contains("opencode"))
+            {
+                add("opencode-cli.exe", true);
+                add("opencode-pty.exe", true);
+                add("opencode-browser-engine.exe", true);
+            }
+            else if (lowerPkg.Contains("codex") || lowerName.Contains("codex") || lowerExe.Contains("codex") || dedicatedFolder.Contains("codex"))
+            {
+                add(@"*\.codex\*", true);
+                add("codex.exe", true);
+                add("codex-*.exe", true);
+            }
+
+            // 6. 第 2 层运行时自动发现并持久化的伴生规则（受忽略列表过滤）
+            if (cfg.PbAutoPatterns != null)
+            {
+                for (int i = 0; i < cfg.PbAutoPatterns.Count; i++)
+                {
+                    add(cfg.PbAutoPatterns[i], true);
+                }
+            }
+
+            truncated = hitLimit;
             return string.Join("; ", patterns.ToArray());
         }
 
-        private static string ResolveDedicatedAppDir(string exePath)
+        internal static string ResolveDedicatedAppDir(string exePath)
         {
             if (string.IsNullOrWhiteSpace(exePath)) return null;
             string dir;
@@ -367,6 +453,11 @@ namespace ProxyLauncher
         }
 
         public static string BuildProfileJson(ProxyConfig config, List<AppEntry> selectedApps, out int droppedCustomProxyApps)
+        {
+            return BuildProfileJson(config, selectedApps, out droppedCustomProxyApps, null);
+        }
+
+        public static string BuildProfileJson(ProxyConfig config, List<AppEntry> selectedApps, out int droppedCustomProxyApps, List<string> warnings)
         {
             droppedCustomProxyApps = 0;
             string defaultHost;
@@ -470,7 +561,12 @@ namespace ProxyLauncher
                     }
                 }
 
-                string patterns = AutoProcessPatterns(entry, perApp.PbExtraPatterns);
+                bool truncated;
+                string patterns = AutoProcessPatterns(entry, perApp, out truncated);
+                if (truncated && warnings != null)
+                {
+                    warnings.Add(string.Format("「{0}」进程规则超出 {1} 字节安全上限，已截断低优先级条目", entry.Name, MaxProcessListUtf8Bytes));
+                }
                 Dictionary<string, object> rule = new Dictionary<string, object>();
                 rule["ProcessName"] = patterns;
                 rule["TargetHosts"] = "*";
@@ -524,9 +620,10 @@ namespace ProxyLauncher
 
             string profileJson;
             int droppedCustomProxyApps = 0;
+            List<string> profileWarnings = new List<string>();
             try
             {
-                profileJson = BuildProfileJson(config, selectedApps, out droppedCustomProxyApps);
+                profileJson = BuildProfileJson(config, selectedApps, out droppedCustomProxyApps, profileWarnings);
             }
             catch (Exception ex)
             {
@@ -538,6 +635,10 @@ namespace ProxyLauncher
                 string warn = string.Format("自定义代理节点已达 ProxyBridge 上限（32 个），有 {0} 个应用已回退到默认代理", droppedCustomProxyApps);
                 AppendLog("[WARN] " + warn, true);
                 RaiseWarning(warn);
+            }
+            for (int w = 0; w < profileWarnings.Count; w++)
+            {
+                AppendLog("[WARN] " + profileWarnings[w], false);
             }
 
             string profileFile;
@@ -822,6 +923,12 @@ namespace ProxyLauncher
         {
             Action<string> handler = WarningRaised;
             if (handler != null) handler(message);
+        }
+
+        public void AppendExternalLog(string text, bool isError)
+        {
+            if (string.IsNullOrWhiteSpace(text)) return;
+            AppendLog(text, isError);
         }
 
         private void AppendLog(string text, bool isError)

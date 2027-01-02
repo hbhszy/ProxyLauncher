@@ -17,8 +17,10 @@ swiftc \
   -target "${ARCH}-apple-macosx13.0" \
   -framework AppKit \
   -framework Foundation \
+  -framework Security \
   -framework SystemConfiguration \
   "${ROOT_DIR}/Sources/Models.swift" \
+  "${ROOT_DIR}/Sources/CompanionDiscovery.swift" \
   "${ROOT_DIR}/Sources/Services.swift" \
   "${ROOT_DIR}/Sources/ProxyBridgeController.swift" \
   "${ROOT_DIR}/tests/MacOSTests.swift" \

@@ -1374,12 +1374,31 @@ namespace ProxyLauncher
             }
         }
 
-        public static async Task<bool> QuitAppAsync(AppEntry entry, bool force)
+        public static Task<bool> QuitAppAsync(AppEntry entry, bool force)
+        {
+            return QuitAppAsync(entry, force, null);
+        }
+
+        public static async Task<bool> QuitAppAsync(AppEntry entry, bool force, CompanionCleanupContext cleanupCtx)
         {
             List<Process> targets = FindRunningProcesses(entry);
             if (targets.Count == 0) return true;
 
             bool hadVisibleWindow = HasVisibleWindow(targets);
+            List<CompanionQuitTarget> companionTargets = null;
+            if (cleanupCtx != null)
+            {
+                List<int> mainPids = new List<int>(targets.Count);
+                for (int i = 0; i < targets.Count; i++)
+                {
+                    try { mainPids.Add(targets[i].Id); } catch { }
+                }
+                try
+                {
+                    companionTargets = CompanionDiscovery.SnapshotCompanionTargetsForQuit(entry, mainPids, cleanupCtx);
+                }
+                catch { }
+            }
 
             try
             {
@@ -1429,6 +1448,10 @@ namespace ProxyLauncher
                 {
                     // Give Electron single-instance lock and child processes (like language_server) time to clean up
                     await Task.Delay(350);
+                    if (companionTargets != null && companionTargets.Count > 0)
+                    {
+                        await CleanupResidualCompanionsAsync(companionTargets);
+                    }
                     return true;
                 }
             }
@@ -1436,7 +1459,95 @@ namespace ProxyLauncher
             List<Process> finalCheck = FindRunningProcesses(entry);
             bool exited = (finalCheck.Count == 0);
             DisposeList(finalCheck);
+            if (exited && companionTargets != null && companionTargets.Count > 0)
+            {
+                await CleanupResidualCompanionsAsync(companionTargets);
+            }
             return exited;
+        }
+
+        private static async Task CleanupResidualCompanionsAsync(List<CompanionQuitTarget> targets)
+        {
+            if (targets == null || targets.Count == 0) return;
+
+            List<CompanionQuitTarget> alive = new List<CompanionQuitTarget>();
+            for (int i = 0; i < targets.Count; i++)
+            {
+                CompanionQuitTarget t = targets[i];
+                if (IsSameProcessStillAlive(t))
+                {
+                    alive.Add(t);
+                }
+            }
+            if (alive.Count == 0) return;
+
+            await Task.Run(delegate()
+            {
+                for (int i = 0; i < alive.Count; i++)
+                {
+                    CompanionQuitTarget t = alive[i];
+                    if (!IsSameProcessStillAlive(t)) continue;
+                    Process proc = null;
+                    try
+                    {
+                        proc = Process.GetProcessById(t.Pid);
+                        if (proc.HasExited) continue;
+                        if (!proc.CloseMainWindow())
+                        {
+                            KillProcessTree(proc);
+                        }
+                    }
+                    catch { }
+                    finally
+                    {
+                        if (proc != null) { try { proc.Dispose(); } catch { } }
+                    }
+                }
+            });
+
+            // Best-effort bounded wait (~1.2s) for companions to finish exiting; escalate remaining to kill once.
+            for (int attempt = 0; attempt < 12; attempt++)
+            {
+                await Task.Delay(100);
+                bool anyAlive = false;
+                for (int i = 0; i < alive.Count; i++)
+                {
+                    if (IsSameProcessStillAlive(alive[i]))
+                    {
+                        anyAlive = true;
+                        if (attempt == 5)
+                        {
+                            Process proc = null;
+                            try
+                            {
+                                proc = Process.GetProcessById(alive[i].Pid);
+                                if (!proc.HasExited) KillProcessTree(proc);
+                            }
+                            catch { }
+                            finally
+                            {
+                                if (proc != null) { try { proc.Dispose(); } catch { } }
+                            }
+                        }
+                    }
+                }
+                if (!anyAlive) break;
+            }
+        }
+
+        private static bool IsSameProcessStillAlive(CompanionQuitTarget target)
+        {
+            if (target == null || target.Pid <= 4) return false;
+            string currentImg = Win32Interop.GetProcessImagePath(target.Pid);
+            if (string.IsNullOrEmpty(currentImg)) return false;
+            string std = ProxyURLParser.StandardizePath(currentImg);
+            if (!string.Equals(std, target.ImagePath, StringComparison.OrdinalIgnoreCase)) return false;
+            if (target.CreationTimeTicks > 0)
+            {
+                long currentTicks = Win32Interop.GetProcessCreationTimeUtcTicks(target.Pid);
+                if (currentTicks > 0 && currentTicks != target.CreationTimeTicks) return false;
+            }
+            return true;
         }
 
         private static bool HasVisibleWindow(List<Process> procs)
@@ -1511,13 +1622,25 @@ namespace ProxyLauncher
             }
         }
 
-        public static async Task<LaunchResult> LaunchAsync(
+        public static Task<LaunchResult> LaunchAsync(
             AppEntry entry,
             bool useProxy,
             ProxyConfig globalConfig,
             PerAppConfig perApp,
             bool restartIfRunning,
             bool forceQuit)
+        {
+            return LaunchAsync(entry, useProxy, globalConfig, perApp, restartIfRunning, forceQuit, null);
+        }
+
+        public static async Task<LaunchResult> LaunchAsync(
+            AppEntry entry,
+            bool useProxy,
+            ProxyConfig globalConfig,
+            PerAppConfig perApp,
+            bool restartIfRunning,
+            bool forceQuit,
+            CompanionCleanupContext cleanupCtx)
         {
             if (restartIfRunning)
             {
@@ -1526,7 +1649,7 @@ namespace ProxyLauncher
                 DisposeList(running);
                 if (hasRunning)
                 {
-                    bool exited = await QuitAppAsync(entry, forceQuit);
+                    bool exited = await QuitAppAsync(entry, forceQuit, cleanupCtx);
                     if (!exited) return LaunchResult.Timeout();
                 }
             }

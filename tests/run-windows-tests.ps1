@@ -20,6 +20,7 @@ $Sources = @(
     (Join-Path $WinSrcDir "AssemblyInfo.cs"),
     (Join-Path $WinSrcDir "Models.cs"),
     (Join-Path $WinSrcDir "Win32Interop.cs"),
+    (Join-Path $WinSrcDir "CompanionDiscovery.cs"),
     (Join-Path $WinSrcDir "Services.cs"),
     (Join-Path $WinSrcDir "ProxyBridgeController.cs"),
     $TestSrc

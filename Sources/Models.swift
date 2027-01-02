@@ -54,6 +54,8 @@ struct PerAppConfig: Codable, Equatable {
     var extraArgsText: String = ""
     var pbProtocol: ProxyBridgeProtocol = .tcp
     var pbExtraPatterns: String = ""
+    var pbAutoPatterns: [String] = []
+    var pbIgnoredPatterns: [String] = []
 
     init(
         customProxyURL: String = "",
@@ -61,7 +63,9 @@ struct PerAppConfig: Codable, Equatable {
         extraEnvText: String = "",
         extraArgsText: String = "",
         pbProtocol: ProxyBridgeProtocol = .tcp,
-        pbExtraPatterns: String = ""
+        pbExtraPatterns: String = "",
+        pbAutoPatterns: [String] = [],
+        pbIgnoredPatterns: [String] = []
     ) {
         self.customProxyURL = customProxyURL
         self.chromiumFlagMode = chromiumFlagMode
@@ -69,6 +73,8 @@ struct PerAppConfig: Codable, Equatable {
         self.extraArgsText = extraArgsText
         self.pbProtocol = pbProtocol
         self.pbExtraPatterns = pbExtraPatterns
+        self.pbAutoPatterns = Self.deduplicatePatterns(pbAutoPatterns)
+        self.pbIgnoredPatterns = Self.deduplicatePatterns(pbIgnoredPatterns)
     }
 
     init(from decoder: Decoder) throws {
@@ -79,6 +85,8 @@ struct PerAppConfig: Codable, Equatable {
         extraArgsText = try c.decodeIfPresent(String.self, forKey: .extraArgsText) ?? ""
         pbProtocol = try c.decodeIfPresent(ProxyBridgeProtocol.self, forKey: .pbProtocol) ?? .tcp
         pbExtraPatterns = try c.decodeIfPresent(String.self, forKey: .pbExtraPatterns) ?? ""
+        pbAutoPatterns = Self.deduplicatePatterns(try c.decodeIfPresent([String].self, forKey: .pbAutoPatterns) ?? [])
+        pbIgnoredPatterns = Self.deduplicatePatterns(try c.decodeIfPresent([String].self, forKey: .pbIgnoredPatterns) ?? [])
     }
 
     var isCustomized: Bool {
@@ -88,6 +96,22 @@ struct PerAppConfig: Codable, Equatable {
             || !extraArgsText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             || pbProtocol != .tcp
             || !pbExtraPatterns.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || !pbAutoPatterns.isEmpty
+            || !pbIgnoredPatterns.isEmpty
+    }
+
+    static func deduplicatePatterns(_ raw: [String]) -> [String] {
+        var result: [String] = []
+        var seen = Set<String>()
+        for item in raw {
+            let trimmed = item.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            let key = trimmed.lowercased()
+            if seen.insert(key).inserted {
+                result.append(trimmed)
+            }
+        }
+        return result
     }
 }
 
@@ -115,6 +139,7 @@ struct ProxyConfig: Codable, Equatable {
     var proxyBridgeAppPaths: [String] = []
     var proxyBridgeInitialized: Bool = false
     var proxyBridgeCustomDir: String = ""
+    var autoDiscoverCompanions: Bool = true
 
     // 极简白名单：只展示用户主动管理的应用
     var managedAppPaths: [String] = []
@@ -144,6 +169,7 @@ struct ProxyConfig: Codable, Equatable {
         proxyBridgeAppPaths: [String] = [],
         proxyBridgeInitialized: Bool = false,
         proxyBridgeCustomDir: String = "",
+        autoDiscoverCompanions: Bool = true,
         managedAppPaths: [String] = [],
         managedAppsInitialized: Bool = false,
         autoCheckUpdates: Bool = true,
@@ -166,6 +192,7 @@ struct ProxyConfig: Codable, Equatable {
         self.proxyBridgeAppPaths = proxyBridgeAppPaths
         self.proxyBridgeInitialized = proxyBridgeInitialized
         self.proxyBridgeCustomDir = proxyBridgeCustomDir
+        self.autoDiscoverCompanions = autoDiscoverCompanions
         self.managedAppPaths = managedAppPaths
         self.managedAppsInitialized = managedAppsInitialized
         self.autoCheckUpdates = autoCheckUpdates
@@ -191,6 +218,7 @@ struct ProxyConfig: Codable, Equatable {
         proxyBridgeAppPaths = try c.decodeIfPresent([String].self, forKey: .proxyBridgeAppPaths) ?? []
         proxyBridgeInitialized = try c.decodeIfPresent(Bool.self, forKey: .proxyBridgeInitialized) ?? false
         proxyBridgeCustomDir = try c.decodeIfPresent(String.self, forKey: .proxyBridgeCustomDir) ?? ""
+        autoDiscoverCompanions = try c.decodeIfPresent(Bool.self, forKey: .autoDiscoverCompanions) ?? true
         managedAppPaths = try c.decodeIfPresent([String].self, forKey: .managedAppPaths) ?? []
         managedAppsInitialized = try c.decodeIfPresent(Bool.self, forKey: .managedAppsInitialized) ?? false
         autoCheckUpdates = try c.decodeIfPresent(Bool.self, forKey: .autoCheckUpdates) ?? true

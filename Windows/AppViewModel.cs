@@ -32,9 +32,11 @@ namespace ProxyLauncher
         private readonly DispatcherTimer _runningPollTimer;
         private readonly DispatcherTimer _tunPollTimer;
         private readonly DispatcherTimer _updatePollTimer;
+        private readonly DispatcherTimer _companionPollTimer;
 
         private CancellationTokenSource _toastCts;
         private CancellationTokenSource _pbReloadCts;
+        private DateTime _pendingReloadDueUtc = DateTime.MinValue;
         private CancellationTokenSource _tunDebounceCts;
         private CancellationTokenSource _tunAutoResumeCts;
         private CancellationTokenSource _updateCheckCts;
@@ -44,6 +46,8 @@ namespace ProxyLauncher
         private bool _isScanningApps;
         private bool _pendingForcedRescan;
         private int _scanGeneration;
+        private int _companionScanRunning;
+        private bool _isPopoverOpen;
         private bool _isModalDialogOpen;
         private bool _disposed;
         private DateTime _lastSaveErrorWarnUtc = DateTime.MinValue;
@@ -201,6 +205,14 @@ namespace ProxyLauncher
             };
             _updatePollTimer.Start();
 
+            _companionPollTimer = new DispatcherTimer(DispatcherPriority.Background, _dispatcher);
+            _companionPollTimer.Interval = TimeSpan.FromSeconds(6.0);
+            _companionPollTimer.Tick += delegate(object s, EventArgs e)
+            {
+                TriggerCompanionDiscoveryAsync();
+            };
+            _companionPollTimer.Start();
+
             NetworkChange.NetworkAddressChanged += OnNetworkChanged;
             NetworkChange.NetworkAvailabilityChanged += OnNetworkAvailabilityChanged;
 
@@ -328,7 +340,17 @@ namespace ProxyLauncher
                         if (!IsRunningFromInstallDir) baseSettingsH += 68;
                         return new Size(336, Math.Min(baseSettingsH, 560));
                     case ActiveScreenKind.AppDetail:
-                        return new Size(336, IsProxyBridgeInstalled ? 390 : 280);
+                        double detailH = IsProxyBridgeInstalled ? 390 : 280;
+                        if (IsProxyBridgeInstalled && !string.IsNullOrEmpty(ActiveScreen.AppPath))
+                        {
+                            PerAppConfig dCfg = GetPerAppConfig(ActiveScreen.AppPath);
+                            if ((dCfg.PbAutoPatterns != null && dCfg.PbAutoPatterns.Count > 0)
+                                || (dCfg.PbIgnoredPatterns != null && dCfg.PbIgnoredPatterns.Count > 0))
+                            {
+                                detailH += 68;
+                            }
+                        }
+                        return new Size(336, detailH);
                     default:
                         return new Size(336, 260);
                 }
@@ -343,6 +365,7 @@ namespace ProxyLauncher
 
         public void OnPopoverOpened()
         {
+            _isPopoverOpen = true;
             _runningPollTimer.Start();
             SyncRunningStatesAsync();
             bool stateChanged = false;
@@ -369,6 +392,7 @@ namespace ProxyLauncher
 
         public void OnPopoverClosed()
         {
+            _isPopoverOpen = false;
             _runningPollTimer.Stop();
             if (PendingAlert != null)
             {
@@ -1408,18 +1432,40 @@ namespace ProxyLauncher
 
         public void ScheduleProxyBridgeReload()
         {
+            ScheduleProxyBridgeReload(450);
+        }
+
+        public void ScheduleProxyBridgeReload(int delayMs)
+        {
             if (!IsProxyBridgeInstalled || !Config.ProxyBridgeEnabled || !IsAdmin) return;
+            int effectiveDelay = Math.Max(50, delayMs);
+            DateTime candidateDue = DateTime.UtcNow.AddMilliseconds(effectiveDelay);
+            if (_pbReloadCts != null && _pendingReloadDueUtc > DateTime.UtcNow && candidateDue > _pendingReloadDueUtc)
+            {
+                // Keep an already-sooner reload (e.g. 450ms user toggle) rather than delaying it for a 2000ms auto-discovery window
+                return;
+            }
+
             CancelPendingReload();
 
             CancellationTokenSource cts = new CancellationTokenSource();
             _pbReloadCts = cts;
+            _pendingReloadDueUtc = candidateDue;
             Task.Run(async delegate()
             {
                 try
                 {
-                    await Task.Delay(450, cts.Token);
+                    await Task.Delay(effectiveDelay, cts.Token);
                     if (!cts.IsCancellationRequested)
                     {
+                        RunOnUI(delegate()
+                        {
+                            if (ReferenceEquals(_pbReloadCts, cts))
+                            {
+                                _pbReloadCts = null;
+                                _pendingReloadDueUtc = DateTime.MinValue;
+                            }
+                        });
                         await ApplyProxyBridgeNowAsync();
                     }
                 }
@@ -1434,6 +1480,233 @@ namespace ProxyLauncher
                 try { _pbReloadCts.Cancel(); } catch { }
                 _pbReloadCts = null;
             }
+            _pendingReloadDueUtc = DateTime.MinValue;
+        }
+
+        // ── Companion Auto-Discovery Engine ──────────────────────────────────
+
+        public void TriggerCompanionDiscoveryAsync()
+        {
+            if (_disposed) return;
+            RunOnUI(delegate()
+            {
+                if (_disposed
+                    || !IsProxyBridgeInstalled
+                    || !Config.ProxyBridgeEnabled
+                    || !IsAdmin
+                    || !Config.AutoDiscoverCompanions
+                    || PbState == null
+                    || PbState.Kind != ProxyBridgeEngineStateKind.Running
+                    || Config.ProxyBridgeAppPaths.Count == 0)
+                {
+                    return;
+                }
+
+                if (Interlocked.CompareExchange(ref _companionScanRunning, 1, 0) != 0)
+                {
+                    return;
+                }
+
+                ProxyConfig cfgCopy = Config.Clone();
+                List<AppEntry> allAppsCopy = new List<AppEntry>(Apps.Count);
+                List<AppEntry> selectedCopy = new List<AppEntry>();
+                HashSet<string> pbSet = new HashSet<string>(cfgCopy.ProxyBridgeAppPaths, StringComparer.OrdinalIgnoreCase);
+                for (int i = 0; i < Apps.Count; i++)
+                {
+                    AppEntry cloned = Apps[i].Clone();
+                    allAppsCopy.Add(cloned);
+                    if (pbSet.Contains(cloned.Path))
+                    {
+                        selectedCopy.Add(cloned);
+                    }
+                }
+
+                if (selectedCopy.Count == 0)
+                {
+                    Interlocked.Exchange(ref _companionScanRunning, 0);
+                    return;
+                }
+
+                DiscoverySnapshot snapshot = CompanionDiscovery.BuildDiscoverySnapshot(cfgCopy, allAppsCopy, selectedCopy);
+
+                Task.Run(delegate()
+                {
+                    Dictionary<string, List<string>> found = null;
+                    try
+                    {
+                        found = CompanionDiscovery.DiscoverNewPatterns(snapshot);
+                    }
+                    catch { }
+                    finally
+                    {
+                        Interlocked.Exchange(ref _companionScanRunning, 0);
+                    }
+
+                    if (found == null || found.Count == 0 || _disposed) return;
+
+                    RunOnUI(delegate()
+                    {
+                        if (_disposed || !Config.AutoDiscoverCompanions) return;
+                        MergeDiscoveredCompanionsOnUI(found);
+                    });
+                });
+            });
+        }
+
+        private void MergeDiscoveredCompanionsOnUI(Dictionary<string, List<string>> found)
+        {
+            bool anyAdded = false;
+            List<string> toastSummaries = new List<string>();
+
+            foreach (KeyValuePair<string, List<string>> kv in found)
+            {
+                string appPath = kv.Key;
+                List<string> candidates = kv.Value;
+                if (candidates == null || candidates.Count == 0) continue;
+                if (!ContainsPath(Config.ProxyBridgeAppPaths, appPath)) continue;
+
+                PerAppConfig perApp;
+                if (!Config.PerAppConfigs.TryGetValue(appPath, out perApp))
+                {
+                    perApp = new PerAppConfig();
+                }
+                if (perApp.PbAutoPatterns == null) perApp.PbAutoPatterns = new List<string>();
+                if (perApp.PbIgnoredPatterns == null) perApp.PbIgnoredPatterns = new List<string>();
+
+                List<string> addedForApp = new List<string>();
+                for (int i = 0; i < candidates.Count; i++)
+                {
+                    if (perApp.PbAutoPatterns.Count >= CompanionDiscovery.MaxAutoPatternsPerApp) break;
+                    string pat = (candidates[i] ?? "").Trim();
+                    if (pat.Length == 0) continue;
+                    if (ContainsPath(perApp.PbIgnoredPatterns, pat)) continue;
+                    if (ContainsPath(perApp.PbAutoPatterns, pat)) continue;
+
+                    perApp.PbAutoPatterns.Add(pat);
+                    addedForApp.Add(pat);
+                }
+
+                if (addedForApp.Count > 0)
+                {
+                    Config.PerAppConfigs[appPath] = perApp;
+                    anyAdded = true;
+
+                    AppEntry app = FindAppByPath(appPath);
+                    string appName = app != null ? app.Name : Path.GetFileNameWithoutExtension(appPath);
+                    string patList = string.Join(", ", addedForApp.ToArray());
+                    _pbController.AppendExternalLog(
+                        string.Format("[AUTO] 为「{0}」自动关联进程规则：{1}", appName, patList),
+                        false);
+                    toastSummaries.Add(string.Format("「{0}」+{1}", appName, patList));
+                }
+            }
+
+            if (anyAdded)
+            {
+                SaveConfig();
+                ScheduleProxyBridgeReload(2000);
+                NotifyStateChanged();
+                NotifyPreferredSize();
+                if (_isPopoverOpen && toastSummaries.Count > 0)
+                {
+                    ShowToast(ToastKind.Info, "已自动关联伴生进程：" + toastSummaries[0]);
+                }
+            }
+        }
+
+        public void IgnoreAutoLearnedPattern(string appPath, string pattern)
+        {
+            if (string.IsNullOrWhiteSpace(appPath) || string.IsNullOrWhiteSpace(pattern)) return;
+            string trimmed = pattern.Trim();
+
+            PerAppConfig perApp;
+            if (!Config.PerAppConfigs.TryGetValue(appPath, out perApp))
+            {
+                perApp = new PerAppConfig();
+            }
+            if (perApp.PbAutoPatterns == null) perApp.PbAutoPatterns = new List<string>();
+            if (perApp.PbIgnoredPatterns == null) perApp.PbIgnoredPatterns = new List<string>();
+
+            RemovePath(perApp.PbAutoPatterns, trimmed);
+            AddUniquePath(perApp.PbIgnoredPatterns, trimmed);
+            Config.PerAppConfigs[appPath] = perApp;
+
+            SaveConfig();
+            if (ContainsPath(Config.ProxyBridgeAppPaths, appPath) && Config.ProxyBridgeEnabled && IsAdmin)
+            {
+                ScheduleProxyBridgeReload(450);
+            }
+            NotifyStateChanged();
+            NotifyPreferredSize();
+        }
+
+        public void ResetIgnoredPatterns(string appPath)
+        {
+            if (string.IsNullOrWhiteSpace(appPath)) return;
+
+            PerAppConfig perApp;
+            if (!Config.PerAppConfigs.TryGetValue(appPath, out perApp))
+            {
+                return;
+            }
+            if (perApp.PbIgnoredPatterns == null || perApp.PbIgnoredPatterns.Count == 0) return;
+
+            perApp.PbIgnoredPatterns.Clear();
+            if (perApp.IsCustomized)
+            {
+                Config.PerAppConfigs[appPath] = perApp;
+            }
+            else
+            {
+                Config.PerAppConfigs.Remove(appPath);
+            }
+
+            SaveConfig();
+            if (ContainsPath(Config.ProxyBridgeAppPaths, appPath) && Config.ProxyBridgeEnabled && IsAdmin)
+            {
+                ScheduleProxyBridgeReload(450);
+            }
+            NotifyStateChanged();
+            NotifyPreferredSize();
+            TriggerCompanionDiscoveryAsync();
+        }
+
+        private Task<CompanionCleanupContext> CaptureCompanionCleanupContextAsync(string appPath)
+        {
+            Func<CompanionCleanupContext> capture = delegate()
+            {
+                if (_disposed) return null;
+                CompanionCleanupContext ctx = new CompanionCleanupContext();
+                ctx.PerApp = GetPerAppConfig(appPath);
+                ctx.AllAppsOwnership = CompanionDiscovery.BuildOwnershipList(Apps);
+                ctx.ProxyPorts = CompanionDiscovery.CollectConfiguredProxyPorts(Config);
+                return ctx;
+            };
+
+            if (_dispatcher.CheckAccess())
+            {
+                return Task.FromResult(capture());
+            }
+            if (_disposed || _dispatcher.HasShutdownStarted || _dispatcher.HasShutdownFinished)
+            {
+                return Task.FromResult<CompanionCleanupContext>(null);
+            }
+
+            TaskCompletionSource<CompanionCleanupContext> tcs = new TaskCompletionSource<CompanionCleanupContext>();
+            try
+            {
+                DispatcherOperation op = _dispatcher.BeginInvoke(new Action(delegate()
+                {
+                    try { tcs.TrySetResult(capture()); }
+                    catch { tcs.TrySetResult(null); }
+                }));
+                op.Aborted += delegate(object s, EventArgs e) { tcs.TrySetResult(null); };
+            }
+            catch
+            {
+                tcs.TrySetResult(null);
+            }
+            return tcs.Task;
         }
 
         private sealed class ProxyBridgeApplySnapshot
@@ -1773,9 +2046,39 @@ namespace ProxyLauncher
 
         public void UpdatePerAppConfig(PerAppConfig perApp, string path)
         {
-            if (perApp.IsCustomized)
+            PerAppConfig current;
+            if (!Config.PerAppConfigs.TryGetValue(path, out current))
             {
-                Config.PerAppConfigs[path] = perApp.Clone();
+                current = new PerAppConfig();
+            }
+
+            // Preserve latest auto-discovered / ignored patterns so detail screen Save() never clobbers background updates
+            PerAppConfig merged = new PerAppConfig();
+            merged.CustomProxyURL = perApp.CustomProxyURL ?? "";
+            merged.ChromiumFlagMode = perApp.ChromiumFlagMode;
+            merged.ExtraEnvText = perApp.ExtraEnvText ?? "";
+            merged.ExtraArgsText = perApp.ExtraArgsText ?? "";
+            merged.PbProtocol = perApp.PbProtocol;
+            merged.PbExtraPatterns = perApp.PbExtraPatterns ?? "";
+            merged.PbAutoPatterns = current.PbAutoPatterns != null
+                ? new List<string>(current.PbAutoPatterns)
+                : new List<string>();
+            merged.PbIgnoredPatterns = current.PbIgnoredPatterns != null
+                ? new List<string>(current.PbIgnoredPatterns)
+                : new List<string>();
+
+            bool editableChanged = !string.Equals(current.CustomProxyURL ?? "", merged.CustomProxyURL, StringComparison.Ordinal)
+                || current.ChromiumFlagMode != merged.ChromiumFlagMode
+                || !string.Equals(current.ExtraEnvText ?? "", merged.ExtraEnvText, StringComparison.Ordinal)
+                || !string.Equals(current.ExtraArgsText ?? "", merged.ExtraArgsText, StringComparison.Ordinal)
+                || current.PbProtocol != merged.PbProtocol
+                || !string.Equals(current.PbExtraPatterns ?? "", merged.PbExtraPatterns, StringComparison.Ordinal);
+
+            if (!editableChanged) return;
+
+            if (merged.IsCustomized)
+            {
+                Config.PerAppConfigs[path] = merged;
             }
             else
             {
@@ -1784,7 +2087,7 @@ namespace ProxyLauncher
             SaveConfig();
             if (ContainsPath(Config.ProxyBridgeAppPaths, path) && Config.ProxyBridgeEnabled && IsAdmin)
             {
-                ScheduleProxyBridgeReload();
+                ScheduleProxyBridgeReload(450);
             }
             NotifyStateChanged();
         }
@@ -2201,8 +2504,11 @@ namespace ProxyLauncher
             try
             {
                 PerAppConfig perApp = GetPerAppConfig(entry.Path);
+                CompanionCleanupContext cleanupCtx = restartIfRunning
+                    ? await CaptureCompanionCleanupContextAsync(entry.Path)
+                    : null;
                 bool wasRunning = entry.IsRunning;
-                LaunchResult result = await AppLauncher.LaunchAsync(entry, useProxy, Config, perApp, restartIfRunning, forceQuit);
+                LaunchResult result = await AppLauncher.LaunchAsync(entry, useProxy, Config, perApp, restartIfRunning, forceQuit, cleanupCtx);
 
                 RunOnUI(delegate()
                 {
@@ -2244,6 +2550,18 @@ namespace ProxyLauncher
                 {
                     await Task.Delay(350);
                     SyncRunningStatesAsync();
+
+                    // Trigger an eager companion scan ~2.5s after launch so sidecars are discovered quickly
+                    Task delayedScan = Task.Run(async delegate()
+                    {
+                        try
+                        {
+                            await Task.Delay(2500);
+                            if (!_disposed) TriggerCompanionDiscoveryAsync();
+                        }
+                        catch { }
+                    });
+                    if (delayedScan == null) { }
                 }
             }
             finally
@@ -2271,7 +2589,8 @@ namespace ProxyLauncher
                 RunOnUI(delegate() { BusyAppPath = entry.Path; NotifyStateChanged(); });
                 try
                 {
-                    bool exited = await AppLauncher.QuitAppAsync(entry, force);
+                    CompanionCleanupContext cleanupCtx = await CaptureCompanionCleanupContextAsync(entry.Path);
+                    bool exited = await AppLauncher.QuitAppAsync(entry, force, cleanupCtx);
                     RunOnUI(delegate()
                     {
                         if (exited)
@@ -2360,6 +2679,7 @@ namespace ProxyLauncher
             _runningPollTimer.Stop();
             _tunPollTimer.Stop();
             _updatePollTimer.Stop();
+            _companionPollTimer.Stop();
             CancelPendingReload();
             CancelPendingTunAutoResume();
             if (_updateCheckCts != null)

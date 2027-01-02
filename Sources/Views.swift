@@ -1049,6 +1049,50 @@ private struct GlobalSettingsView: View {
 
 // MARK: - 精简单应用配置视图
 
+private struct CompanionChipFlowLayout: Layout {
+    var spacing: CGFloat = 5
+    var lineSpacing: CGFloat = 5
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let maxWidth = proposal.width ?? .infinity
+        var curX: CGFloat = 0
+        var curY: CGFloat = 0
+        var lineHeight: CGFloat = 0
+        var totalWidth: CGFloat = 0
+
+        for subview in subviews {
+            let size = subview.sizeThatFits(.unspecified)
+            if curX > 0 && curX + size.width > maxWidth {
+                curX = 0
+                curY += lineHeight + lineSpacing
+                lineHeight = 0
+            }
+            curX += size.width + spacing
+            totalWidth = max(totalWidth, curX - spacing)
+            lineHeight = max(lineHeight, size.height)
+        }
+        return CGSize(width: min(totalWidth, maxWidth), height: curY + lineHeight)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        var curX = bounds.minX
+        var curY = bounds.minY
+        var lineHeight: CGFloat = 0
+
+        for subview in subviews {
+            let size = subview.sizeThatFits(.unspecified)
+            if curX > bounds.minX && curX + size.width > bounds.maxX {
+                curX = bounds.minX
+                curY += lineHeight + lineSpacing
+                lineHeight = 0
+            }
+            subview.place(at: CGPoint(x: curX, y: curY), proposal: ProposedViewSize(size))
+            curX += size.width + spacing
+            lineHeight = max(lineHeight, size.height)
+        }
+    }
+}
+
 private struct AppDetailView: View {
     @ObservedObject var vm: AppViewModel
     let entry: AppEntry
@@ -1056,8 +1100,16 @@ private struct AppDetailView: View {
     @State private var perApp: PerAppConfig = PerAppConfig()
     @State private var isLoaded: Bool = false
 
+    private var livePerApp: PerAppConfig {
+        let latest = vm.perAppConfig(for: entry.path)
+        var merged = perApp
+        merged.pbAutoPatterns = latest.pbAutoPatterns
+        merged.pbIgnoredPatterns = latest.pbIgnoredPatterns
+        return merged
+    }
+
     private var previewPatterns: String {
-        ProxyBridgeController.autoProcessPatterns(for: entry, extra: perApp.pbExtraPatterns)
+        ProxyBridgeController.autoProcessPatterns(for: entry, perApp: livePerApp)
     }
 
     var body: some View {
@@ -1114,6 +1166,61 @@ private struct AppDetailView: View {
                                     save()
                                     vm.activeScreen = .apps
                                 }
+                        }
+
+                        if !livePerApp.pbAutoPatterns.isEmpty || !livePerApp.pbIgnoredPatterns.isEmpty {
+                            VStack(alignment: .leading, spacing: 6) {
+                                HStack {
+                                    Text("自动发现的关联进程")
+                                        .font(.system(size: 11, weight: .semibold))
+                                    Spacer()
+                                    if !livePerApp.pbIgnoredPatterns.isEmpty {
+                                        Button("重置忽略") {
+                                            vm.resetIgnoredPatterns(for: entry.path)
+                                        }
+                                        .buttonStyle(.borderless)
+                                        .font(.system(size: 10.5))
+                                        .foregroundColor(.accentColor)
+                                        .help("恢复已被屏蔽的自动发现规则")
+                                    }
+                                }
+
+                                if livePerApp.pbAutoPatterns.isEmpty {
+                                    Text("部分自动发现规则已屏蔽，可点击右侧「重置忽略」恢复")
+                                        .font(.system(size: 10.5))
+                                        .foregroundColor(.secondary)
+                                } else {
+                                    CompanionChipFlowLayout(spacing: 5, lineSpacing: 5) {
+                                        ForEach(livePerApp.pbAutoPatterns, id: \.self) { pat in
+                                            HStack(spacing: 4) {
+                                                Text(shortChipLabel(pat))
+                                                    .font(.system(size: 10.5, design: .monospaced))
+                                                    .lineLimit(1)
+                                                Button {
+                                                    vm.ignoreAutoLearnedPattern(pat, for: entry.path)
+                                                } label: {
+                                                    Image(systemName: "xmark")
+                                                        .font(.system(size: 8.5, weight: .semibold))
+                                                        .foregroundColor(.secondary)
+                                                }
+                                                .buttonStyle(.plain)
+                                                .help("移除并屏蔽该自动关联规则")
+                                            }
+                                            .padding(.horizontal, 7)
+                                            .padding(.vertical, 3)
+                                            .background(
+                                                Capsule()
+                                                    .fill(Color.primary.opacity(0.06))
+                                            )
+                                            .overlay(
+                                                Capsule()
+                                                    .stroke(Color.primary.opacity(0.12), lineWidth: 0.75)
+                                            )
+                                            .help(pat)
+                                        }
+                                    }
+                                }
+                            }
                         }
 
                         VStack(alignment: .leading, spacing: 4) {
@@ -1182,8 +1289,12 @@ private struct AppDetailView: View {
         }
     }
 
+    private func shortChipLabel(_ pattern: String) -> String {
+        guard pattern.count > 34 else { return pattern }
+        return "..." + String(pattern.suffix(31))
+    }
+
     private func save() {
-        guard vm.perAppConfig(for: entry.path) != perApp else { return }
         vm.updatePerAppConfig(perApp, for: entry.path)
     }
 }

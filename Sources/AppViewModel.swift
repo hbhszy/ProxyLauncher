@@ -61,10 +61,15 @@ final class AppViewModel: ObservableObject {
     private var observers: [NSObjectProtocol] = []
     private var toastTask: Task<Void, Never>?
     private var pbReloadTask: Task<Void, Never>?
+    private var pbReloadDueDate: Date?
     private var tunDebounceTask: Task<Void, Never>?
     private var tunAutoResumeTask: Task<Void, Never>?
     private var tunPollTimer: Timer?
     private var networkMonitor: NetworkChangeMonitor?
+    private var companionPollTimer: Timer?
+    private var companionScanTask: Task<Void, Never>?
+    private var companionLaunchTriggerTask: Task<Void, Never>?
+    private var companionScanInFlight: Bool = false
     private var initialUpdateDelayTask: Task<Void, Never>?
     private var updateCheckTask: Task<Void, Never>?
     private var updateDownloadTask: Task<Void, Never>?
@@ -124,8 +129,15 @@ final class AppViewModel: ObservableObject {
             return NSSize(width: 320, height: 380)
         case .settings:
             return NSSize(width: 316, height: isProxyBridgeInstalled ? 452 : 470)
-        case .appDetail:
-            return NSSize(width: 316, height: isProxyBridgeInstalled ? 356 : 230)
+        case let .appDetail(appPath):
+            var detailHeight: CGFloat = isProxyBridgeInstalled ? 356 : 230
+            if isProxyBridgeInstalled {
+                let pa = perAppConfig(for: appPath)
+                if !pa.pbAutoPatterns.isEmpty || !pa.pbIgnoredPatterns.isEmpty {
+                    detailHeight += 68
+                }
+            }
+            return NSSize(width: 316, height: detailHeight)
         }
     }
 
@@ -202,6 +214,7 @@ final class AppViewModel: ObservableObject {
 
         setupWorkspaceObservers()
         setupTunMonitoring()
+        setupCompanionDiscoveryTimer()
         setupUpdateScheduler()
         refreshApps()
 
@@ -223,6 +236,9 @@ final class AppViewModel: ObservableObject {
         tunDebounceTask?.cancel()
         tunAutoResumeTask?.cancel()
         networkMonitor?.stop()
+        companionPollTimer?.invalidate()
+        companionScanTask?.cancel()
+        companionLaunchTriggerTask?.cancel()
         updatePollTimer?.invalidate()
         initialUpdateDelayTask?.cancel()
         updateCheckTask?.cancel()
@@ -242,6 +258,12 @@ final class AppViewModel: ObservableObject {
         tunAutoResumeTask = nil
         networkMonitor?.stop()
         networkMonitor = nil
+        companionPollTimer?.invalidate()
+        companionPollTimer = nil
+        companionScanTask?.cancel()
+        companionScanTask = nil
+        companionLaunchTriggerTask?.cancel()
+        companionLaunchTriggerTask = nil
         updatePollTimer?.invalidate()
         updatePollTimer = nil
         initialUpdateDelayTask?.cancel()
@@ -260,9 +282,14 @@ final class AppViewModel: ObservableObject {
             forName: NSWorkspace.didLaunchApplicationNotification,
             object: nil,
             queue: .main
-        ) { [weak self] _ in
+        ) { [weak self] note in
+            let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+            let launchedPath = app?.bundleURL?.standardizedFileURL.path
             Task { @MainActor in
                 self?.syncRunningStates()
+                if let p = launchedPath, self?.config.proxyBridgeAppPaths.contains(p) == true {
+                    self?.scheduleDelayedCompanionDiscovery(delayNanoseconds: 2_500_000_000)
+                }
             }
         }
 
@@ -663,15 +690,158 @@ final class AppViewModel: ObservableObject {
         }
     }
 
-    func scheduleProxyBridgeReload() {
+    func scheduleProxyBridgeReload(delayMs: Int = 450) {
         guard isProxyBridgeInstalled && config.proxyBridgeEnabled else { return }
+        let effectiveMs = max(50, delayMs)
+        let candidateDue = Date().addingTimeInterval(Double(effectiveMs) / 1000.0)
+        if pbReloadTask != nil, let existingDue = pbReloadDueDate, existingDue > Date(), candidateDue > existingDue {
+            return
+        }
+
         pbReloadTask?.cancel()
-        pbReloadTask = Task {
-            try? await Task.sleep(nanoseconds: 450_000_000)
-            if !Task.isCancelled {
-                await applyProxyBridgeNow()
+        pbReloadDueDate = candidateDue
+        let delayNs = UInt64(effectiveMs) * 1_000_000
+        pbReloadTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: delayNs)
+            guard !Task.isCancelled, let self else { return }
+            self.pbReloadDueDate = nil
+            await self.applyProxyBridgeNow()
+        }
+    }
+
+    // MARK: - 伴生进程自动发现引擎
+
+    private func setupCompanionDiscoveryTimer() {
+        companionPollTimer?.invalidate()
+        companionPollTimer = Timer.scheduledTimer(withTimeInterval: 6.0, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                self?.triggerCompanionDiscovery()
             }
         }
+    }
+
+    private func scheduleDelayedCompanionDiscovery(delayNanoseconds: UInt64) {
+        companionLaunchTriggerTask?.cancel()
+        companionLaunchTriggerTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: delayNanoseconds)
+            guard !Task.isCancelled, let self else { return }
+            self.triggerCompanionDiscovery()
+        }
+    }
+
+    func triggerCompanionDiscovery() {
+        guard isProxyBridgeInstalled,
+              config.proxyBridgeEnabled,
+              config.autoDiscoverCompanions,
+              !config.proxyBridgeAppPaths.isEmpty,
+              !companionScanInFlight else {
+            return
+        }
+        guard case .running = pbState else { return }
+
+        let selected = apps.filter { config.proxyBridgeAppPaths.contains($0.path) }
+        guard !selected.isEmpty else { return }
+
+        let snapshot = CompanionDiscovery.buildDiscoverySnapshot(
+            config: config,
+            allApps: apps,
+            selectedApps: selected
+        )
+        companionScanInFlight = true
+        companionScanTask = Task { [weak self] in
+            let found = await Task.detached(priority: .utility) {
+                CompanionDiscovery.discoverNewPatterns(snapshot: snapshot)
+            }.value
+            guard let self else { return }
+            self.companionScanInFlight = false
+            guard !Task.isCancelled, !found.isEmpty, self.config.autoDiscoverCompanions else { return }
+            self.mergeDiscoveredCompanions(found)
+        }
+    }
+
+    private func mergeDiscoveredCompanions(_ found: [String: [String]]) {
+        var anyAdded = false
+
+        for (appPath, candidates) in found {
+            guard !candidates.isEmpty, config.proxyBridgeAppPaths.contains(appPath) else { continue }
+            var perApp = config.perAppConfigs[appPath] ?? PerAppConfig()
+            var addedForApp: [String] = []
+
+            for raw in candidates {
+                if perApp.pbAutoPatterns.count >= CompanionDiscovery.maxAutoPatternsPerApp { break }
+                let pat = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !pat.isEmpty else { continue }
+                if perApp.pbIgnoredPatterns.contains(where: { $0.caseInsensitiveCompare(pat) == .orderedSame }) {
+                    continue
+                }
+                if perApp.pbAutoPatterns.contains(where: { $0.caseInsensitiveCompare(pat) == .orderedSame }) {
+                    continue
+                }
+                perApp.pbAutoPatterns.append(pat)
+                addedForApp.append(pat)
+            }
+
+            if !addedForApp.isEmpty {
+                config.perAppConfigs[appPath] = perApp
+                anyAdded = true
+
+                let appName = apps.first(where: { $0.path == appPath })?.name
+                    ?? URL(fileURLWithPath: appPath).deletingPathExtension().lastPathComponent
+                let patList = addedForApp.joined(separator: ", ")
+                pbController.appendExternalLog("[AUTO] 为「\(appName)」自动关联进程规则：\(patList)")
+            }
+        }
+
+        if anyAdded {
+            saveConfig()
+            scheduleProxyBridgeReload(delayMs: 2000)
+            notifyPreferredSize()
+        }
+    }
+
+    func ignoreAutoLearnedPattern(_ pattern: String, for appPath: String) {
+        let trimmed = pattern.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !appPath.isEmpty, !trimmed.isEmpty else { return }
+
+        var perApp = config.perAppConfigs[appPath] ?? PerAppConfig()
+        perApp.pbAutoPatterns.removeAll { $0.caseInsensitiveCompare(trimmed) == .orderedSame }
+        if !perApp.pbIgnoredPatterns.contains(where: { $0.caseInsensitiveCompare(trimmed) == .orderedSame }) {
+            perApp.pbIgnoredPatterns.append(trimmed)
+        }
+        config.perAppConfigs[appPath] = perApp
+        saveConfig()
+
+        if config.proxyBridgeAppPaths.contains(appPath) && config.proxyBridgeEnabled {
+            scheduleProxyBridgeReload(delayMs: 450)
+        }
+        notifyPreferredSize()
+    }
+
+    func resetIgnoredPatterns(for appPath: String) {
+        guard !appPath.isEmpty, var perApp = config.perAppConfigs[appPath] else { return }
+        guard !perApp.pbIgnoredPatterns.isEmpty else { return }
+
+        perApp.pbIgnoredPatterns.removeAll()
+        if perApp.isCustomized {
+            config.perAppConfigs[appPath] = perApp
+        } else {
+            config.perAppConfigs.removeValue(forKey: appPath)
+        }
+        saveConfig()
+
+        if config.proxyBridgeAppPaths.contains(appPath) && config.proxyBridgeEnabled {
+            scheduleProxyBridgeReload(delayMs: 450)
+        }
+        notifyPreferredSize()
+        triggerCompanionDiscovery()
+    }
+
+    private func makeCompanionCleanupContext(for appPath: String) -> CompanionCleanupContext {
+        CompanionCleanupContext(
+            perApp: perAppConfig(for: appPath),
+            allAppsOwnership: CompanionDiscovery.buildOwnershipList(allApps: apps),
+            proxyPorts: CompanionDiscovery.collectConfiguredProxyPorts(config: config)
+        )
     }
 
     func applyProxyBridgeNow() async {
@@ -825,14 +995,30 @@ final class AppViewModel: ObservableObject {
     }
 
     func updatePerAppConfig(_ perApp: PerAppConfig, for path: String) {
-        if perApp.isCustomized {
-            config.perAppConfigs[path] = perApp
+        let current = config.perAppConfigs[path] ?? PerAppConfig()
+
+        // Preserve latest auto-discovered / ignored patterns so detail view Save never clobbers background updates
+        var merged = perApp
+        merged.pbAutoPatterns = current.pbAutoPatterns
+        merged.pbIgnoredPatterns = current.pbIgnoredPatterns
+
+        let editableChanged = current.customProxyURL != merged.customProxyURL
+            || current.chromiumFlagMode != merged.chromiumFlagMode
+            || current.extraEnvText != merged.extraEnvText
+            || current.extraArgsText != merged.extraArgsText
+            || current.pbProtocol != merged.pbProtocol
+            || current.pbExtraPatterns != merged.pbExtraPatterns
+
+        guard editableChanged else { return }
+
+        if merged.isCustomized {
+            config.perAppConfigs[path] = merged
         } else {
             config.perAppConfigs.removeValue(forKey: path)
         }
         saveConfig()
         if config.proxyBridgeAppPaths.contains(path) && config.proxyBridgeEnabled {
-            scheduleProxyBridgeReload()
+            scheduleProxyBridgeReload(delayMs: 450)
         }
     }
 
@@ -1171,6 +1357,7 @@ final class AppViewModel: ObservableObject {
         defer { busyAppPath = nil }
 
         let perApp = perAppConfig(for: entry.path)
+        let cleanupCtx = restartIfRunning ? makeCompanionCleanupContext(for: entry.path) : nil
         let wasRunning = entry.isRunning
         let result = await AppLauncher.launch(
             entry: entry,
@@ -1178,7 +1365,8 @@ final class AppViewModel: ObservableObject {
             globalConfig: config,
             perApp: perApp,
             restartIfRunning: restartIfRunning,
-            forceQuit: forceQuit
+            forceQuit: forceQuit,
+            cleanupContext: cleanupCtx
         )
 
         switch result {
@@ -1199,6 +1387,7 @@ final class AppViewModel: ObservableObject {
             }
             try? await Task.sleep(nanoseconds: 250_000_000)
             syncRunningStates()
+            scheduleDelayedCompanionDiscovery(delayNanoseconds: 2_500_000_000)
 
         case .timeoutWaitingForQuit:
             pendingAlert = PendingActionAlert(reason: .quitTimedOut(entry, useProxy: useProxy))
@@ -1212,7 +1401,8 @@ final class AppViewModel: ObservableObject {
         Task {
             busyAppPath = entry.path
             defer { busyAppPath = nil }
-            let exited = await AppLauncher.quitApp(entry, force: force)
+            let cleanupCtx = makeCompanionCleanupContext(for: entry.path)
+            let exited = await AppLauncher.quitApp(entry, force: force, cleanupContext: cleanupCtx)
             if exited {
                 proxiedPaths.remove(entry.path)
                 syncRunningStates()
